@@ -1,6 +1,6 @@
 # Host (Linux) AmiDefrag: the CLI (plain gcc, no deps) and the GTK3 window
 # (needs libgtk-3-dev).  Both run the same core on image files and raw disks.
-CORE = carr volume fsmap ffs_map pfs_map pfs_core pfs_defrag sfs_map ffs_core ffs_defrag sfs_defrag blockdev clib build
+CORE = carr volume fsmap ffs_map pfs_map pfs_core pfs_defrag sfs_map ffs_core ffs_defrag ffs_pack sfs_defrag blockdev clib build
 CORESRC = $(addprefix ../src/,$(addsuffix .c,$(CORE)))
 SRCS = ../src/cli.c $(CORESRC) amiga_shim.c host_rdargs.c host_locale.c host_platform.c host_main.c
 GUISRCS = $(CORESRC) amiga_shim.c host_locale.c host_platform.c gui_gtk.c

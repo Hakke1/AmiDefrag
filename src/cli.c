@@ -14,6 +14,7 @@
 #include "fsmap.h"
 #include "cli.h"
 #include "ffs_defrag.h"
+#include "ffs_pack.h"
 #include "pfs_defrag.h"
 #include "sfs_defrag.h"
 #include "pfs_core.h"
@@ -22,14 +23,14 @@ extern BOOL AmiDefrag_Debug;
 #include "version.h"
 #include "locale_support.h"
 
-#define TEMPLATE "VOLUME,IMAGE/K,PART/K,LIST/S,MAP/S,WIDTH/N,FILES/S,DEBUG/S,DEFRAG/S,DRYRUN/S,FORCE/S,LIVE/S"
-enum { A_VOLUME, A_IMAGE, A_PART, A_LIST, A_MAP, A_WIDTH, A_FILES, A_DEBUG, A_DEFRAG, A_DRYRUN, A_FORCE, A_LIVE, A_COUNT };
+#define TEMPLATE "VOLUME,IMAGE/K,PART/K,LIST/S,MAP/S,WIDTH/N,FILES/S,DEBUG/S,DEFRAG/S,DRYRUN/S,FORCE/S,LIVE/S,REARRANGE/S,BACKUP/K,RESTORE/K"
+enum { A_VOLUME, A_IMAGE, A_PART, A_LIST, A_MAP, A_WIDTH, A_FILES, A_DEBUG, A_DEFRAG, A_DRYRUN, A_FORCE, A_LIVE, A_REARRANGE, A_BACKUP, A_RESTORE, A_COUNT };
 
 static void out(const char *s) { PutStr((CONST_STRPTR)s); }
 
 static void outf(const char *fmt, ...)
 {
-    char buf[256];
+    char buf[700];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -98,6 +99,68 @@ static LONG run_defrag_sfs(struct BlockDev *bd, const struct VolumeInfo *v, BOOL
     return rc;
 }
 
+static void print_run(const struct BlockDev *bd, const struct VolumeInfo *v, const struct FfsDefragStats *st, BOOL dry)
+{
+    if (st->aborted) out(GS(MSG_CLI_FILE_STOPPED));
+    outf(GS(MSG_CLI_RUN_SUMMARY),
+         dry ? GS(MSG_CLI_DRY_RUN) : GS(MSG_CLI_DONE), (unsigned long)st->candidates, (unsigned long)st->moved,
+         dry ? GS(MSG_CLI_WOULD_MOVE) : GS(MSG_CLI_MOVED), (unsigned long)st->moved_blocks,
+         (unsigned long)st->skipped_space, (unsigned long)st->skipped_error,
+         st->needs_validation ? (v->fskind == FS_PFS ? GS(MSG_CLI_RUN_AGAIN_SUFFIX) : GS(MSG_CLI_NEEDS_VALIDATION_SUFFIX)) : "");
+    if (st->skipped_open)
+        outf(GS(MSG_CLI_OPEN_SKIPPED), (unsigned long)st->skipped_open);
+    if (st->needs_room)
+        outf(GS(MSG_CLI_NEEDS_ROOM), (unsigned long)st->needs_room);
+    if (st->moved_aside)
+        outf(GS(MSG_CLI_MOVED_ASIDE), (unsigned long)st->moved_aside, (unsigned long)st->moved_aside_blocks);
+    outf(GS(MSG_CLI_DEVICE_IO), (unsigned long)bd->reads, (unsigned long)bd->writes);
+}
+
+/* REARRANGE: a floppy as a whole, see ffs_pack.h */
+static LONG run_pack(struct BlockDev *bd, const struct VolumeInfo *v, BOOL dry, BOOL force, const char *file)
+{
+    const struct FfsDefragPlatform *pf = FfsDefrag_DefaultPlatform();
+    struct FfsDefragOpts  o;
+    struct FfsDefragStats st;
+    char err[160], path[256];
+    LONG rc;
+
+    memset(&o, 0, sizeof(o));
+    o.dry_run = dry;
+    path[0] = '\0';
+    if (!dry && FfsPack_Usable(v)) {
+        ULONG bytes = v->num_blocks * v->sector_size;
+        if (file) AD_SNPRINTF(path, "%s", file);
+        else if (!pf->find_backup(pf->ud, v, bytes, path, sizeof(path))) {
+            outf(GS(MSG_CLI_PACK_NO_BACKUP), (unsigned long)(bytes / 1024));
+            return RETURN_ERROR;
+        }
+        if (!force) {
+            outf(GS(MSG_CLI_PACK_WARNING), v->dosname, path);
+            if (!cli_confirm()) { out(GS(MSG_CLI_CANCELLED)); return RETURN_WARN; }
+        }
+    }
+    rc = FfsPack_Run(bd, v, &o, path, pf, cli_log, dry ? NULL : cli_move, NULL, &st, err, sizeof(err));
+    if (err[0]) outf("%s\n", err);
+    if (rc == RETURN_FAIL) outf(GS(MSG_CLI_PACK_DAMAGED), path, v->dosname, path);
+    else print_run(bd, v, &st, dry);
+    return rc;
+}
+
+static LONG run_restore(struct BlockDev *bd, const struct VolumeInfo *v, const char *file, BOOL force)
+{
+    char err[160];
+    LONG rc;
+    if (!force) {
+        outf(GS(MSG_CLI_RESTORE_WARNING), v->dosname, file);
+        if (!cli_confirm()) { out(GS(MSG_CLI_CANCELLED)); return RETURN_WARN; }
+    }
+    rc = FfsPack_Restore(bd, v, file, FfsDefrag_DefaultPlatform(), cli_log, NULL, err, sizeof(err));
+    if (err[0]) outf("%s\n", err);
+    if (rc == RETURN_OK) out(GS(MSG_CLI_RESTORED));
+    return rc;
+}
+
 static LONG run_defrag(struct BlockDev *bd, const struct VolumeInfo *v, BOOL dry, BOOL force, BOOL live)
 {
     struct FfsDefragOpts  o;
@@ -118,20 +181,7 @@ static LONG run_defrag(struct BlockDev *bd, const struct VolumeInfo *v, BOOL dry
     rc = (v->fskind == FS_PFS ? PfsDefrag_Run : FfsDefrag_Run)
              (bd, v, &o, FfsDefrag_DefaultPlatform(), cli_log, dry ? NULL : cli_move, NULL, &st, err, sizeof(err));
     if (err[0]) outf("%s\n", err);
-    if (st.aborted) out(GS(MSG_CLI_FILE_STOPPED));
-    outf(GS(MSG_CLI_RUN_SUMMARY),
-         dry ? GS(MSG_CLI_DRY_RUN) : GS(MSG_CLI_DONE), (unsigned long)st.candidates, (unsigned long)st.moved,
-         dry ? GS(MSG_CLI_WOULD_MOVE) : GS(MSG_CLI_MOVED), (unsigned long)st.moved_blocks,
-         (unsigned long)st.skipped_space, (unsigned long)st.skipped_error,
-         st.needs_validation ? (v->fskind == FS_PFS ? GS(MSG_CLI_RUN_AGAIN_SUFFIX) : GS(MSG_CLI_NEEDS_VALIDATION_SUFFIX)) : "");
-    if (st.skipped_open)
-        outf(GS(MSG_CLI_OPEN_SKIPPED), (unsigned long)st.skipped_open);
-    if (st.needs_room)
-        outf(GS(MSG_CLI_NEEDS_ROOM),
-             (unsigned long)st.needs_room);
-    if (st.moved_aside)
-        outf(GS(MSG_CLI_MOVED_ASIDE), (unsigned long)st.moved_aside, (unsigned long)st.moved_aside_blocks);
-    outf(GS(MSG_CLI_DEVICE_IO), (unsigned long)bd->reads, (unsigned long)bd->writes);
+    print_run(bd, v, &st, dry);
     return rc;
 }
 
@@ -404,6 +454,11 @@ LONG cli_run(void)
         if (!bd) { outf(GS(MSG_CLI_CANNOT_OPEN_UNIT), v->devname, (unsigned long)v->unit); rc = RETURN_ERROR; goto done; }
     }
 
+    if (args[A_RESTORE]) { rc = run_restore(bd, v, (const char *)args[A_RESTORE], args[A_FORCE] != 0); goto done; }
+    if (args[A_REARRANGE]) {
+        rc = run_pack(bd, v, args[A_DRYRUN] != 0, args[A_FORCE] != 0, (const char *)args[A_BACKUP]);
+        goto done;
+    }
     /* DEFRAG goes straight to the engine: it has its own checks and its
      * journal recovery must run even when the map cannot be built. */
     if (args[A_DEFRAG] || args[A_DRYRUN]) {

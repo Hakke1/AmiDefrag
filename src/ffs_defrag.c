@@ -19,7 +19,6 @@
 #define WINDOWS      32                 /* cheapest stretches looked at closer, per file */
 #define TOP_RUNS     256                /* largest free runs a clearing is planned with */
 #define MAX_EVICT    256                /* most whole files moved out of one stretch */
-#define JOURNAL_MAGIC 0x41444A31UL      /* 'ADJ1' */
 #define J_MAGIC 0
 #define J_STATE 1
 #define J_HDR   2
@@ -181,7 +180,7 @@ static BOOL journal_set(struct Eng *e, ULONG state, ULONG hdrkey, const UBYTE *i
         }
     }
     memset(rec, 0, sizeof(rec));
-    putl(rec, J_MAGIC, JOURNAL_MAGIC);
+    putl(rec, J_MAGIC, FFS_JOURNAL_MAGIC);
     putl(rec, J_STATE, state);
     putl(rec, J_HDR, hdrkey);
     putl(rec, J_IMGLEN, state ? e->v.bsz : 0);
@@ -195,7 +194,7 @@ static BOOL journal_recover(struct Eng *e)
     UBYTE rec[32];
     ULONG hdrkey, imglen;
     if (!journal_get(e, 0, rec, sizeof(rec))) return FALSE;
-    if (be32(rec, 0) != JOURNAL_MAGIC) return TRUE;             /* fresh file */
+    if (be32(rec, 0) != FFS_JOURNAL_MAGIC) return TRUE;             /* fresh file */
     e->jseq = be32(rec, J_SEQ * 4);
     if (be32(rec, J_STATE * 4) != 1) return TRUE;
     hdrkey = be32(rec, J_HDR * 4);
@@ -292,7 +291,7 @@ static BOOL recover_root(struct Eng *e, struct BlockDev *bd, const struct Volume
             ULONG alt = 0, rkey = e->jcount >= 1 && journal_get(e, 0, rec, 32) ? be32(rec, J_HDR * 4) : 0;
             if (ffs_read(save, 0, 1, e->chunk)) alt = bel(e->chunk, 2);
             if (rkey && (rkey == root || (alt && rkey == alt))) root = rkey;
-            if (e->jcount >= 1 && journal_get(e, 0, rec, 32) && be32(rec, 0) == JOURNAL_MAGIC &&
+            if (e->jcount >= 1 && journal_get(e, 0, rec, 32) && be32(rec, 0) == FFS_JOURNAL_MAGIC &&
                 be32(rec, J_STATE * 4) == 1 && be32(rec, J_HDR * 4) == root && be32(rec, J_IMGLEN * 4) == t.bsz) {
                 ULONG done = 0, idx = 1;
                 BOOL got = TRUE;

@@ -5,7 +5,7 @@
    development build ("-dev3", counted up for every build handed out) and is
    "" in a release. */
 #define AMIDEFRAG_VERNUM   "0.6"
-#define AMIDEFRAG_VERSUFFIX "-dev3"
+#define AMIDEFRAG_VERSUFFIX "-dev4"
 #define AMIDEFRAG_VERDATE  "25.12.2026"      /* dd.mm.yyyy, update with VERNUM */
 #define AMIDEFRAG_VERSION  "V" AMIDEFRAG_VERNUM AMIDEFRAG_VERSUFFIX
 #define AMIDEFRAG_VERTITLE "AmiDefrag " AMIDEFRAG_VERSION

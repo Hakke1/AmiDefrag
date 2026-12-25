@@ -55,6 +55,7 @@
 
 #define FFS_JOURNAL_NAME   "AmiDefrag.journal"
 #define FFS_JOURNAL_BLOCKS 4            /* file size in FS blocks */
+#define FFS_JOURNAL_MAGIC  0x41444A31UL /* 'ADJ1', first longword; the second is 1 while an entry is in use */
 
 struct FfsDefragOpts {
     BOOL dry_run;        /* plan and report only, nothing written */
@@ -100,6 +101,15 @@ struct FfsDefragPlatform {
      * the DosList volume node.  Returns the number found, which may
      * exceed max (then only max were stored). */
     ULONG (*open_keys)(void *ud, const struct VolumeInfo *v, ULONG *keys, ULONG max);
+    /* For ffs_pack.h.  find_backup: a name for an image file of that many
+     * bytes, one that does not exist yet, on another volume that has the
+     * space and survives a reboot; FALSE = nowhere.  save_backup: write
+     * total bytes from chunk[0], chunk[1], ... (each chunk_bytes long, the
+     * last one what is left) to it, read it back and get it onto the disk. */
+    BOOL (*find_backup)(void *ud, const struct VolumeInfo *v, ULONG bytes, char *path, ULONG pathlen);
+    BOOL (*save_backup)(void *ud, const char *path, UBYTE *const *chunk, ULONG chunk_bytes, ULONG total,
+                        char *err, ULONG errlen);
+    BOOL (*delete_backup)(void *ud, const char *path);
 };
 const struct FfsDefragPlatform *FfsDefrag_DefaultPlatform(void);
 

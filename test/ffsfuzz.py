@@ -16,6 +16,11 @@ AmiDefrag.journal file in, records the md5 of every file, then:
      the bitmap (validate() below, a Python stand-in for FFS's), run
      AmiDefrag once more, and checks the files and bitmap as in 1.
 
+  3. on images of floppy size: runs  REARRANGE  (src/ffs_pack.c) on the same
+     starting image and checks as in 1, with no fragmented file left; then
+     again with a crash halfway, after which  RESTORE  must bring back the
+     starting image byte for byte.
+
 Every other image is crowded: filled to the brim, then worn by deleting and
 writing, so that most files need room made for them.
 
@@ -288,6 +293,30 @@ def final_checks(img, files, skipped, tag):
     return 0
 
 
+def rearrange(it, img, pristine, files, rng):
+    backup = img + ".AmiDefrag-backup.adf"
+    if os.path.exists(backup): os.remove(backup)
+    cmd = f'"{HOST}" IMAGE="{img}" REARRANGE FORCE'
+    shutil.copy(pristine, img)
+    r = sh(cmd, check=False)
+    if r.returncode != 0:
+        return fail(f"rearrange rc={r.returncode}\n{r.stdout}", img, f"it{it}_pack")
+    if os.path.exists(backup):
+        return fail("rearrange left its backup behind", img, f"it{it}_pack")
+    if final_checks(img, files, 0, f"it{it}_pack"):
+        return 1
+    shutil.copy(pristine, img)
+    r = sh(cmd, env={"AMIDEFRAG_CRASH_AFTER": str(rng.randrange(1, 8))}, check=False)
+    if r.returncode == 99:
+        shutil.copy(pristine, img + ".good")         # any good disk of that size
+        sh(f'"{HOST}" IMAGE="{img}.good" RESTORE "{backup}" FORCE')
+        if md5(img + ".good") != md5(pristine) or md5(backup) != md5(pristine):
+            return fail("restore does not give the old disk", img, f"it{it}_restore")
+        os.remove(backup)
+    print("      rearranged: all contiguous, restore ok")
+    return 0
+
+
 def iteration(it, seed):
     rng = random.Random(seed)
     img = os.path.join(WORK, "fuzz.hdf")
@@ -306,6 +335,9 @@ def iteration(it, seed):
     aside = [l for l in out.splitlines() if l.startswith("Moved aside")]
     print(f"      clean run: moved {moved}, skipped {skipped}, {writes} writes" + "".join("; " + l for l in aside))
     if final_checks(img, files, skipped, f"it{it}_clean"):
+        return 1
+
+    if nblocks * 512 <= 2 * 1024 * 1024 and frag0 and rearrange(it, img, pristine, files, rng):
         return 1
 
     # crash replays on the pristine image

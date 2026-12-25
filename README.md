@@ -41,6 +41,10 @@ Windows never did that. It moves one file at a time through a filesystem
 call, and the filesystem commits each move atomically, so the volume is
 valid at every instant. AmiDefrag follows that model.
 
+Floppy disks are the exception, on request: they are often too full to be
+defragmented file by file, so AmiDefrag can also rearrange them as a whole,
+the classic way, after saving the disk as an image file (see *Floppy disks*).
+
 ## What it does today
 
 * Lists the partitions in the DOS device list (name, volume, filesystem,
@@ -97,6 +101,24 @@ volumes, hard links skipped as headers only), PFS3 `PFS\x`/`PDS\x`
   validator + rerun, with every file's md5 checked and the bitmap
   cross-checked; and by a byte-identical differential run of the m68k
   binary under vamos against the Linux build.
+* **Floppy disks** (`src/ffs_pack.c`) — moving a file needs free space for
+  a second copy of it, which a full floppy does not have, and on OFS a
+  file cannot be moved in parts. For OFS/FFS disks up to 2 MB
+  (`DOS\0`-`DOS\5`, not the boot volume) the Defragment requester therefore
+  offers *Rearrange* next to *File by file*. It reads the whole disk into
+  memory (about 1 MB for a DD disk), gives every block a new place, and
+  writes back the cylinders that differ: files in one piece at both ends of
+  the disk, directories and file headers together behind the root block in
+  listing order, the free space in one piece. The disk is **not** valid
+  while it is being written, so: a disk with a read error, an invalid
+  bitmap or anything inconsistent is refused; every pointer of the new disk
+  is checked in memory first; the old disk is saved as an ADF file next to
+  AmiDefrag or on `SYS:` (never in `RAM:`) and read back before the first
+  write; everything is read back at the end; an error puts the old contents
+  back from memory. After a crash or a power cut
+  `AmiDefrag DF0: RESTORE <file>` writes the ADF back. It is deleted only
+  after a good run. Objects somebody has a lock on, and used blocks nothing
+  refers to, keep their place.
 * **SFS** (implemented, `src/sfs_defrag.c`) — the SmartFilesystem handler
   contains its own transaction-safe defragmenter, driven in single steps
   through the `ACTION_SFS_DEFRAGMENT_INIT` / `ACTION_SFS_DEFRAGMENT_STEP`
@@ -202,6 +224,8 @@ AmiDefrag DH1: FILES                list the fragmented files (PFS3; all files w
 AmiDefrag DH1: DRYRUN               what DEFRAG would move, nothing written (FFS, PFS3)
 AmiDefrag DH1: DEFRAG               defragment (asks for YES unless FORCE)
 AmiDefrag SYS: DEFRAG LIVE          the boot volume, live mode (see below)
+AmiDefrag DF0: REARRANGE            a floppy as a whole (BACKUP=<file>: where to save it first)
+AmiDefrag DF0: RESTORE Work:x.adf   write a saved floppy back
 ```
 
 ### The boot volume

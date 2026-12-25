@@ -154,7 +154,91 @@ static ULONG pf_open_keys(void *ud, const struct VolumeInfo *v, ULONG *keys, ULO
     return n;
 }
 
-static const struct FfsDefragPlatform amiga_pf = { pf_inhibit, pf_create_journal, pf_delete_journal, NULL, NULL, pf_open_keys };
+/* The backup goes next to the program or to SYS:, whichever is on another
+ * volume, is no RAM disk and has the space. */
+static BOOL pf_find_backup(void *ud, const struct VolumeInfo *v, ULONG bytes, char *path, ULONG pathlen)
+{
+    static const char *const dirs[] = { "PROGDIR:", "SYS:" };
+    struct Process  *me = (struct Process *)FindTask(NULL);
+    struct InfoData *id = (struct InfoData *)AllocVec(sizeof(*id), MEMF_PUBLIC);
+    struct MsgPort  *ram;
+    APTR  oldwin = me->pr_WindowPtr;
+    BOOL  found = FALSE;
+    UWORD i, k;
+    (void)ud;
+    if (!id) return FALSE;
+    me->pr_WindowPtr = (APTR)-1;                     /* no "please insert volume" */
+    ram = DeviceProc((CONST_STRPTR)"RAM:");
+    for (i = 0; i < 2 && !found; i++) {
+        BPTR l = Lock((CONST_STRPTR)dirs[i], ACCESS_READ);
+        struct MsgPort *port;
+        if (!l) continue;
+        port = ((struct FileLock *)BADDR(l))->fl_Task;
+        if (port != ram && port != (struct MsgPort *)v->handler &&
+            Info(l, id) && id->id_DiskState == ID_VALIDATED && id->id_BytesPerBlock > 0 &&
+            (ULONG)(id->id_NumBlocks - id->id_NumBlocksUsed) > bytes / id->id_BytesPerBlock * 21 / 20 + 8 &&
+            NameFromLock(l, (STRPTR)path, (LONG)pathlen - 40)) {
+            ULONG n = strlen(path);
+            if (n && path[n - 1] != ':') path[n++] = '/';
+            for (k = 1; k < 10 && !found; k++) {
+                BPTR f;
+                snprintf(path + n, pathlen - n, k > 1 ? "AmiDefrag-%s-%lu.adf" : "AmiDefrag-%s.adf", v->dosname, (unsigned long)k);
+                f = Lock((CONST_STRPTR)path, ACCESS_READ);
+                if (f) UnLock(f);                    /* an earlier one that is still needed? */
+                else   found = IoErr() == ERROR_OBJECT_NOT_FOUND;
+            }
+        }
+        UnLock(l);
+    }
+    me->pr_WindowPtr = oldwin;
+    FreeVec(id);
+    return found;
+}
+
+static BOOL pf_delete_backup(void *ud, const char *path)
+{
+    (void)ud;
+    return DeleteFile((CONST_STRPTR)path) != 0;
+}
+
+static BOOL pf_save_backup(void *ud, const char *path, UBYTE *const *chunk, ULONG chunk_bytes, ULONG total,
+                           char *err, ULONG errlen)
+{
+    BPTR   fh = Open((CONST_STRPTR)path, MODE_NEWFILE);
+    UBYTE *b = (UBYTE *)AllocVec(chunk_bytes, MEMF_PUBLIC);
+    BOOL   ok = fh && b;
+    ULONG  i, at, len;
+    LONG   e = IoErr();
+    for (i = at = 0; ok && at < total; i++, at += len) {
+        len = total - at < chunk_bytes ? total - at : chunk_bytes;
+        if (Write(fh, chunk[i], (LONG)len) != (LONG)len) { e = IoErr(); ok = FALSE; }
+    }
+    if (fh && !Close(fh)) { if (ok) e = IoErr(); ok = FALSE; }
+    if (ok) {
+        BPTR l = Lock((CONST_STRPTR)path, ACCESS_READ);
+        if (l) {                                     /* out of the filesystem's buffers */
+            DoPkt(((struct FileLock *)BADDR(l))->fl_Task, ACTION_FLUSH, 0, 0, 0, 0, 0);
+            UnLock(l);
+        }
+        fh = Open((CONST_STRPTR)path, MODE_OLDFILE);
+        ok = fh != 0;
+        for (i = at = 0; ok && at < total; i++, at += len) {
+            len = total - at < chunk_bytes ? total - at : chunk_bytes;
+            ok = Read(fh, b, (LONG)len) == (LONG)len && memcmp(b, chunk[i], len) == 0;
+        }
+        if (fh) Close(fh);
+        if (!ok) e = 0;
+    }
+    if (b) FreeVec(b);
+    if (!ok) {
+        if (err) snprintf(err, errlen, "cannot save %s (error %ld), nothing changed", path, (long)e);
+        pf_delete_backup(ud, path);
+    }
+    return ok;
+}
+
+static const struct FfsDefragPlatform amiga_pf = { pf_inhibit, pf_create_journal, pf_delete_journal, NULL, NULL, pf_open_keys,
+                                                   pf_find_backup, pf_save_backup, pf_delete_backup };
 
 const struct FfsDefragPlatform *FfsDefrag_DefaultPlatform(void)
 {

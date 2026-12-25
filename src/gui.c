@@ -41,6 +41,7 @@
 #include "volume.h"
 #include "fsmap.h"
 #include "ffs_defrag.h"
+#include "ffs_pack.h"
 #include "pfs_defrag.h"
 #include "sfs_defrag.h"
 #include "gui.h"
@@ -765,7 +766,9 @@ static void defragment(struct Gui *g)
     struct BlockDev *bd;
     struct FfsDefragOpts  o;
     struct FfsDefragStats st;
-    char err[128], body[900];
+    const struct FfsDefragPlatform *pf = FfsDefrag_DefaultPlatform();
+    char err[160], body[1300], backup[200];
+    BOOL pack = FALSE;           /* rearrange the disk as a whole */
     LONG rc;
 
     if (!g->have_map || g->map_vol < 0 || g->map_vol >= (WORD)g->vols->count) return;
@@ -798,12 +801,24 @@ static void defragment(struct Gui *g)
         set_defrag_enabled(g, TRUE);
         return;
     }
-    AD_SNPRINTF(body,
-        GS(MSG_FFS_WARNING_BODY),
-        g->map.volname, v->dosname, (unsigned long)st.candidates, (unsigned long)st.cand_blocks,
-        (unsigned long)st.moved, (unsigned long)(st.skipped_space + st.needs_room),
-        st.needs_room ? GS(MSG_FFS_WARNING_PFS_ROOM_SUFFIX) : "");
-    if (ask(g, GS(MSG_WARNING_TITLE), body, GS(MSG_BACKUP_DEFRAGMENT_CANCEL)) != 1) {
+    if (FfsPack_Usable(v) && pf->find_backup(pf->ud, v, v->num_blocks * v->sector_size, backup, sizeof(backup))) {
+        AD_SNPRINTF(body, GS(MSG_PACK_WARNING_BODY), g->map.volname, v->dosname, (unsigned long)st.candidates,
+                    backup, (unsigned long)st.moved, (unsigned long)st.needs_room);
+        rc = ask(g, GS(MSG_WARNING_TITLE), body, GS(MSG_PACK_GADGETS));
+        pack = rc == 1;
+    } else {
+        AD_SNPRINTF(body,
+            GS(MSG_FFS_WARNING_BODY),
+            g->map.volname, v->dosname, (unsigned long)st.candidates, (unsigned long)st.cand_blocks,
+            (unsigned long)st.moved, (unsigned long)(st.skipped_space + st.needs_room),
+            st.needs_room ? GS(MSG_FFS_WARNING_PFS_ROOM_SUFFIX) : "");
+        if (FfsPack_Usable(v)) {
+            size_t n = strlen(body);
+            snprintf(body + n, sizeof(body) - n, GS(MSG_PACK_NO_BACKUP), (unsigned long)(v->num_blocks * v->sector_size / 1024));
+        }
+        rc = ask(g, GS(MSG_WARNING_TITLE), body, GS(MSG_BACKUP_DEFRAGMENT_CANCEL));
+    }
+    if (rc == 0) {
         set_status(g, GS(MSG_CANCELLED));
         BlockDev_Close(bd);
         set_defrag_enabled(g, TRUE);
@@ -815,12 +830,21 @@ static void defragment(struct Gui *g)
     set_stop_enabled(g, TRUE);
     {
         ULONG t0 = now_seconds(), secs;
-        rc = (v->fskind == FS_PFS ? PfsDefrag_Run : FfsDefrag_Run)
-                 (bd, v, &o, FfsDefrag_DefaultPlatform(), defrag_log, defrag_move, g, &st, err, sizeof(err));
+        if (pack) rc = FfsPack_Run(bd, v, &o, backup, pf, defrag_log, defrag_move, g, &st, err, sizeof(err));
+        else rc = (v->fskind == FS_PFS ? PfsDefrag_Run : FfsDefrag_Run)
+                      (bd, v, &o, pf, defrag_log, defrag_move, g, &st, err, sizeof(err));
         secs = now_seconds() - t0;
         g->scanning = FALSE;
         set_stop_enabled(g, FALSE);
         BlockDev_Close(bd);
+        if (pack && (rc == RETURN_ERROR || rc == RETURN_FAIL)) {     /* nothing changed, or disk damaged */
+            analyze(g);
+            if (rc == RETURN_ERROR) AD_SNPRINTF(body, "%s", err);
+            else AD_SNPRINTF(body, GS(MSG_PACK_DAMAGED_BODY), err, v->dosname, backup, v->dosname, v->dosname, backup);
+            set_status(g, err);
+            ask(g, GS(MSG_APPNAME), body, GS(MSG_OK));
+            return;
+        }
         if (rc != RETURN_FAIL && !st.needs_validation && !g->quit) {
             char moved[24], aside[24];
             Volume_SizeString(st.moved_blocks, g->map.blocksize, moved, sizeof(moved));
