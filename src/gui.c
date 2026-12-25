@@ -55,7 +55,6 @@ enum { GID_LIST = 1, GID_ANALYZE, GID_RESCAN, GID_DEFRAG, GID_STOP, GID_ABOUT };
 #define PAD    6          /* space around the gadgets */
 #define LIST_ROWS     4   /* volume list: rows it always has */
 #define MIN_MAP_ROWS  6   /* map rows left at the smallest window size */
-#define STATUS_LINES  2
 
 struct Gui {
     struct Screen  *scr;
@@ -86,6 +85,8 @@ struct Gui {
     BOOL  scanning;
     BOOL  stop;                  /* Stop button pressed during a scan or run */
     char  status[300];
+    BOOL  status_wrap;           /* it may take a second line */
+    UWORD status_lines;          /* lines the layout has for it: 1 or 2 */
     ULONG last_pct;
 };
 
@@ -173,8 +174,8 @@ static UWORD fit_chars(struct RastPort *rp, const char *s, UWORD len, WORD width
 static WORD text_left(const struct Gui *g)  { return (WORD)(g->bor_l + 4); }
 static WORD text_right(const struct Gui *g) { return (WORD)(g->win_w - g->win->BorderRight - 5); }
 
-/* The status text, broken at a space onto the second line when it is too
- * wide for the window; what still does not fit ends in "...". */
+/* The status text on the line or two it has, broken at a space; what does
+ * not fit ends in "...". */
 static void draw_status(struct Gui *g)
 {
     static const char dots[] = "...";
@@ -185,13 +186,13 @@ static void draw_status(struct Gui *g)
 
     SetDrMd(rp, JAM1);
     SetAPen(rp, 0);
-    RectFill(rp, x, g->status_y, text_right(g), g->status_y + STATUS_LINES * g->fh - 1);
+    RectFill(rp, x, g->status_y, text_right(g), g->status_y + g->status_lines * g->fh - 1);
     SetAPen(rp, 1);
-    for (line = 0; line < STATUS_LINES && len > 0; line++) {
+    for (line = 0; line < g->status_lines && len > 0; line++) {
         UWORD n = fit_chars(rp, s, len, width);
         BOOL  cut = FALSE;
         if (n < len) {
-            if (line + 1 < STATUS_LINES) {
+            if (line + 1 < g->status_lines) {
                 UWORD b = n;
                 while (b > 0 && s[b] != ' ') b--;
                 if (b > 0) n = b;
@@ -206,12 +207,6 @@ static void draw_status(struct Gui *g)
         s += n; len -= n;
         while (len > 0 && *s == ' ') { s++; len--; }
     }
-}
-
-static void set_status(struct Gui *g, const char *s)
-{
-    strncpy(g->status, s, sizeof(g->status) - 1);
-    draw_status(g);
 }
 
 /* One square of class c: a map cell or a legend swatch. */
@@ -296,6 +291,25 @@ static void draw_map(struct Gui *g)
     draw_cells(g, 0, 0xFFFFFFFFUL);
 }
 
+static UWORD lines_wanted(struct Gui *g)
+{
+    WORD width = (WORD)(text_right(g) - text_left(g) + 1);
+    return g->status_wrap && TextLength(g->win->RPort, (CONST_STRPTR)g->status, strlen(g->status)) > width ? 2 : 1;
+}
+
+/* From the bottom up: status, legend, and the map takes what is left below
+ * map_y. */
+static void place_map(struct Gui *g)
+{
+    WORD map_h;
+    g->status_lines = lines_wanted(g);
+    g->status_y = g->win_h - g->win->BorderBottom - PAD / 2 - g->status_lines * g->fh;
+    g->legend_y = g->status_y - g->fh - 4;
+    map_h       = (WORD)(g->legend_y - PAD / 2 - 2 - g->map_y);
+    g->map_h    = map_h > 0 ? map_h : 1;         /* huge font on a small screen */
+    fit_grid(g);
+}
+
 static void redraw_all(struct Gui *g)
 {
     draw_map_frame(g);
@@ -303,6 +317,25 @@ static void redraw_all(struct Gui *g)
     draw_legend(g);
     draw_status(g);
 }
+
+static void show_status(struct Gui *g, const char *s, BOOL wrap)
+{
+    strncpy(g->status, s, sizeof(g->status) - 1);
+    g->status_wrap = wrap;
+    if (lines_wanted(g) == g->status_lines) { draw_status(g); return; }
+    place_map(g);
+    SetAPen(g->win->RPort, 0);
+    SetDrMd(g->win->RPort, JAM1);
+    RectFill(g->win->RPort, g->bor_l, g->map_y - 2, g->win_w - g->win->BorderRight - 1,
+             g->win_h - g->win->BorderBottom - 1);
+    redraw_all(g);
+}
+
+/* A result or an error: it stays, so when it is too long for one line the
+ * map gives up a little height for a second one. */
+static void set_status(struct Gui *g, const char *s)   { show_status(g, s, TRUE); }
+/* A passing message: always one line, so the map holds still. */
+static void set_progress(struct Gui *g, const char *s) { show_status(g, s, FALSE); }
 
 /* Repaint the cells covering blocks [blk, blk+n). */
 static void draw_blocks(struct Gui *g, ULONG blk, ULONG n)
@@ -483,7 +516,7 @@ static BOOL drain_msgs(struct Gui *g, const char *stop_text)
         else if (iclass == IDCMP_GADGETUP && gad->GadgetID == GID_LIST) g->selected = (WORD)code;
         else if (pressed_button(iclass, code, gad) == GID_STOP && !g->stop) {
             g->stop = TRUE;
-            if (stop_text) set_status(g, stop_text);
+            if (stop_text) set_progress(g, stop_text);
         }
     }
     relayout(g);
@@ -501,22 +534,25 @@ static BOOL scan_progress(void *ud, ULONG done, ULONG total, const char *what)
         g->last_pct = pct;
         if (pct == 0xFFFF) AD_SNPRINTF(s, GS(MSG_GUI_PROGRESS_COUNT), what, (unsigned long)done);
         else               AD_SNPRINTF(s, GS(MSG_GUI_PROGRESS_PCT), what, (unsigned long)pct);
-        set_status(g, s);
+        set_progress(g, s);
     }
     return TRUE;
 }
 
-static void summarize(struct Gui *g)
+static void summarize(struct Gui *g, const char *suffix)
 {
     const struct FsMap *m = &g->map;
     char s[300], sz[24];
     ULONG p = m->files ? m->frag_files * 1000 / m->files : 0;
+    size_t n;
     Volume_SizeString(m->count[BLK_FREE], m->blocksize, sz, sizeof(sz));
     AD_SNPRINTF(s, GS(MSG_GUI_SUMMARY),
                 m->volname, (unsigned long)m->files, (unsigned long)m->frag_files,
                 (unsigned long)(p / 10), (unsigned long)(p % 10),
                 (unsigned long)m->extra_runs, sz,
                 m->note[0] ? " - " : "", m->note);
+    n = strlen(s);
+    snprintf(s + n, sizeof(s) - n, "%s", suffix);
     set_status(g, s);
 }
 
@@ -550,19 +586,13 @@ static void analyze(struct Gui *g)
         g->map_vol  = vol;
         fit_grid(g);
         draw_map(g);
-        summarize(g);
-        /* FFS: only when there is a fragmented file to move.  SFS: the
-         * handler's defragmenter also packs files together, so it has
-         * work even when no file is fragmented. */
         /* Boot volume: say so on the status line and keep the button
          * enabled, so a click explains the refusal instead of a ghosted
          * button leaving the user guessing. */
-        if ((v->fskind == FS_FFS || v->fskind == FS_PFS) && v->is_boot) {
-            size_t n = strlen(g->status);
-            strncpy(g->status + n, GS(MSG_GUI_BOOT_SUFFIX), sizeof(g->status) - 1 - n);
-            g->status[sizeof(g->status) - 1] = 0;
-            draw_status(g);
-        }
+        summarize(g, (v->fskind == FS_FFS || v->fskind == FS_PFS) && v->is_boot ? GS(MSG_GUI_BOOT_SUFFIX) : "");
+        /* FFS: only when there is a fragmented file to move.  SFS: the
+         * handler's defragmenter also packs files together, so it has
+         * work even when no file is fragmented. */
         set_defrag_enabled(g, ((v->fskind == FS_FFS || v->fskind == FS_PFS) && g->map.frag_files > 0) ||
                               SfsDefrag_Available(v));
     } else {
@@ -582,7 +612,7 @@ static void analyze(struct Gui *g)
 
 static void defrag_log(void *ud, const char *line)
 {
-    set_status((struct Gui *)ud, line);
+    set_progress((struct Gui *)ud, line);
 }
 
 /* FFS engine callback: a block range changed class (cls 0xFF = idle poll). */
@@ -613,7 +643,7 @@ struct SfsRunUi { struct Gui *g; ULONG t0, last_secs, moved; };
  * and in the SFS run that pointer is the SfsRunUi, not the Gui. */
 static void sfs_log(void *ud, const char *line)
 {
-    set_status(((struct SfsRunUi *)ud)->g, line);
+    set_progress(((struct SfsRunUi *)ud)->g, line);
 }
 
 static BOOL sfs_move(void *ud, ULONG src, ULONG dst, ULONG n)
@@ -634,7 +664,7 @@ static BOOL sfs_move(void *ud, ULONG src, ULONG dst, ULONG n)
         AD_SNPRINTF(s, GS(MSG_GUI_SFS_RUNNING), g->map.volname, mv,
                     (unsigned long)(secs / 60), (unsigned long)(secs % 60),
                     g->stop ? GS(MSG_GUI_SFS_STOPPING_SUFFIX) : "");
-        set_status(g, s);
+        set_progress(g, s);
     }
     return drain_msgs(g, GS(MSG_GUI_STOPPING_STEP));
 }
@@ -871,7 +901,6 @@ static BOOL layout(struct Gui *g)
     struct Gadget *prev;
     struct NewGadget ng;
     UWORD inner_w, inner_h, lv_rows, lv_h, y;
-    WORD  map_h;
 
     g->win_w = w->Width;
     g->win_h = w->Height;
@@ -916,14 +945,10 @@ static BOOL layout(struct Gui *g)
     y += ng.ng_Height + PAD;
 
     /* map takes what is left above legend + status */
-    g->status_y = g->win_h - w->BorderBottom - PAD / 2 - STATUS_LINES * g->fh;
-    g->legend_y = g->status_y - g->fh - 4;
-    g->map_x    = g->bor_l + PAD + 2;
-    g->map_y    = y + 2;
-    g->map_w    = inner_w - PAD * 2 - 4;
-    map_h       = (WORD)(g->legend_y - PAD / 2 - 2 - g->map_y);
-    g->map_h    = map_h > 0 ? map_h : 1;         /* huge font on a small screen */
-    fit_grid(g);
+    g->map_x = g->bor_l + PAD + 2;
+    g->map_y = y + 2;
+    g->map_w = inner_w - PAD * 2 - 4;
+    place_map(g);
 
     AddGList(w, g->glist, (UWORD)~0, -1, NULL);
     RefreshGList(g->glist, w, NULL, -1);
@@ -985,7 +1010,7 @@ static void set_limits(struct Gui *g)
     min_w = (WORD)(w->BorderLeft + w->BorderRight + 5 * (btn_w + 8) + 6 * PAD);
     min_h = (WORD)(w->BorderTop + PAD + LIST_ROWS * (g->fh + 1) + 4 + PAD + g->fh + 6 + PAD +
                    2 + MIN_MAP_ROWS * PITCH + 2 + PAD / 2 +
-                   g->fh + 4 + STATUS_LINES * g->fh + PAD / 2 + w->BorderBottom);
+                   g->fh + 4 + g->fh + PAD / 2 + w->BorderBottom);
     if (min_w > w->Width)  min_w = w->Width;
     if (min_h > w->Height) min_h = w->Height;
     WindowLimits(w, min_w, min_h, ~0, ~0);
