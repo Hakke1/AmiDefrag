@@ -503,7 +503,7 @@ static void finish_dryrun(struct App *a)
         "interrupted one.",
         a->map.volname, v->dosname, (unsigned long)a->st.candidates, (unsigned long)a->st.cand_blocks,
         (unsigned long)a->st.moved, (unsigned long)(a->st.skipped_space + a->st.needs_room),
-        v->fskind == FS_PFS ? " (room is made for them by moving other files aside)" : "",
+        a->st.needs_room ? " (room is made for them by moving other files aside)" : "",
         HostPlatform_JournalPath(v));
     if (!ask(a, "AmiDefrag - Warning", body, "I have a backup - _Defragment", TRUE)) {
         set_status_now(a, "Cancelled.");

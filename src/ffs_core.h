@@ -98,8 +98,12 @@ BOOL  ffs_is_header   (const UBYTE *b, ULONG nlongs, ULONG type, LONG sectype);
 BOOL  ffs_bm_isfree(const struct FfsVol *v, ULONG blk);
 void  ffs_bm_set   (struct FfsVol *v, ULONG blk, BOOL isfree);
 BOOL  ffs_bm_flush (struct FfsVol *v);                 /* write dirty pages */
+/* the first free run at or after *start: its start and length; FALSE = none */
+BOOL  ffs_bm_next_run(const struct FfsVol *v, ULONG *start, ULONG *len);
 /* smallest free run of at least `need` blocks (best fit); 0 = none */
 ULONG ffs_bm_find_run(const struct FfsVol *v, ULONG need);
+/* the same, using nothing inside [ex_lo, ex_hi) */
+ULONG ffs_bm_find_run_ex(const struct FfsVol *v, ULONG need, ULONG ex_lo, ULONG ex_hi);
 
 /* root block bitmap-valid flag, written immediately */
 BOOL  ffs_write_root_flag(struct FfsVol *v, BOOL valid);

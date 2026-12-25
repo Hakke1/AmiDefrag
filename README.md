@@ -76,11 +76,24 @@ volumes, hard links skipped as headers only), PFS3 `PFS\x`/`PDS\x`
   either the old or the new copy referenced, never both, so the FFS
   validator can only find leaked blocks, which it frees. A torn header or
   root write is repaired from the journal on the next run (the root is
-  found again by scanning for the journal file's header). Only files in
-  more than one run are touched; free space is not consolidated yet on
-  FFS (the PFS3 engine's room-making pass is not ported).
+  found again by scanning for the journal file's header).
+  Files with no free run large enough get room made for them in a second
+  pass, smallest first: of all stretches between the blocks that never
+  move (headers, directories, bitmap, open files) the engine takes the one
+  that can be cleared with the least copying, checks on paper that
+  everything in it has a place elsewhere, moves it there and the file in.
+  A contiguous file goes aside as a whole and stays contiguous. Pieces of a
+  file that is fragmented anyway go wherever blocks are free, so such a
+  file can get more pieces until its own turn comes; the commit is then the
+  rewrite of the one header or extension block that lists them, journaled
+  the same way. On OFS every data block names the next one, so there
+  fragmented files are not moved aside. What still cannot be contiguous is
+  written into the largest free runs if that saves at least a quarter of
+  its pieces, and reported as skipped. A nearly full disk can therefore
+  end with a few fragmented files, some in more pieces than before, but
+  never with a contiguous file split.
   Verified by `test/ffsfuzz.py`: random xdftool images across all DOS
-  types, crash and torn-sector injection after random writes, then
+  types, every other one nearly full, crash and torn-sector injection after random writes, then
   validator + rerun, with every file's md5 checked and the bitmap
   cross-checked; and by a byte-identical differential run of the m68k
   binary under vamos against the Linux build.

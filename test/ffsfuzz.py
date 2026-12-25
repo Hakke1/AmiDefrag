@@ -16,6 +16,9 @@ AmiDefrag.journal file in, records the md5 of every file, then:
      the bitmap (validate() below, a Python stand-in for FFS's), run
      AmiDefrag once more, and checks the files and bitmap as in 1.
 
+Every other image is crowded: filled to the brim, then worn by deleting and
+writing, so that most files need room made for them.
+
 Requirements: amitools (xdftool) on PATH, host/amidefrag built.
 Usage: python3 ffsfuzz.py [iterations] [base_seed]
 Failed iterations keep their images as work/fuzz/fail_*.hdf.
@@ -47,7 +50,7 @@ def md5(path):
 
 # ---------------------------------------------------------------- image ---
 
-def build_image(img, rng):
+def build_image(img, rng, crowded=False):
     """Random fragmented image; returns {amiga_path: md5}."""
     dostype = rng.choice(DOSTYPES)
     while True:
@@ -64,6 +67,9 @@ def build_image(img, rng):
             break
     budget = int(nblocks * 512 * rng.uniform(0.25, 0.6))
     cap = max(4000, nblocks * 512 // 8)          # keep single files small vs the disk
+    if crowded:
+        budget = int(nblocks * 512 * rng.uniform(0.80, 0.88))
+        cap = max(4000, nblocks * 512 // 14)
     files = {}
     tmp = os.path.join(WORK, "f.bin")
     dirs = [""]
@@ -77,6 +83,7 @@ def build_image(img, rng):
     while used < budget and n < 40:
         size = min(cap, rng.choice([rng.randint(1, 3000), rng.randint(3000, 60000), rng.randint(60000, 400000)]))
         if used + size > budget: break
+        if crowded: size = max(size, budget // 40)
         with open(tmp, "wb") as f:
             f.write(os.urandom(size))
         path = rng.choice(dirs) + f"f{n}"
@@ -99,6 +106,24 @@ def build_image(img, rng):
         if r.returncode != 0: break            # disk full
         files[path] = md5(tmp)
         extra += 1
+    for i in range(8 if crowded else 0):
+        # one out, two of half its size in: holes of all sizes, and files
+        # that lie across them
+        path = rng.choice(sorted(files))
+        r = sh(f'xdftool "{img}" delete "{path}"')
+        del files[path]
+        for j in range(2):
+            with open(tmp, "wb") as f:
+                f.write(os.urandom(rng.randint(cap // 4, cap // 2)))
+            path = rng.choice(dirs) + f"h{i}_{j}"
+            if sh(f'xdftool "{img}" write "{tmp}" "{path}"', check=False).returncode == 0:
+                files[path] = md5(tmp)
+            else:
+                sh(f'xdftool "{img}" delete "{path}"', check=False)
+    if crowded and files:                      # a little air, and space for the journal
+        path = rng.choice(sorted(files))
+        sh(f'xdftool "{img}" delete "{path}"')
+        del files[path]
     with open(tmp, "wb") as f:
         f.write(b"\0" * 2048)
     sh(f'xdftool "{img}" write "{tmp}" AmiDefrag.journal')
@@ -267,9 +292,10 @@ def iteration(it, seed):
     rng = random.Random(seed)
     img = os.path.join(WORK, "fuzz.hdf")
     pristine = os.path.join(WORK, "pristine.hdf")
-    files, dostype, nblocks = build_image(img, rng)
+    crowded = it % 2 == 1
+    files, dostype, nblocks = build_image(img, rng, crowded)
     frag0, unknown0, note0, valid0, _ = analyse(img)
-    print(f"[{it}] seed {seed}: {dostype}, {nblocks} blocks, {len(files)} files, {frag0} fragmented")
+    print(f"[{it}] seed {seed}: {dostype}, {nblocks} blocks, {len(files)} files, {frag0} fragmented{', crowded' if crowded else ''}")
     if unknown0 or note0:
         return fail(f"fresh xdftool image already inconsistent: unknown={unknown0} {note0}", img, f"it{it}_fresh")
     shutil.copy(img, pristine)
@@ -277,13 +303,15 @@ def iteration(it, seed):
     rc, writes, moved, skipped, out = run_defrag(img)
     if rc not in (0, 5):
         return fail(f"defrag rc={rc}\n{out}", img, f"it{it}_rc")
-    print(f"      clean run: moved {moved}, skipped {skipped}, {writes} writes")
+    aside = [l for l in out.splitlines() if l.startswith("Moved aside")]
+    print(f"      clean run: moved {moved}, skipped {skipped}, {writes} writes" + "".join("; " + l for l in aside))
     if final_checks(img, files, skipped, f"it{it}_clean"):
         return 1
 
     # crash replays on the pristine image
     if writes > 0:
-        points = sorted(set([0, 1, writes - 1] + [rng.randrange(writes) for _ in range(3)]))
+        points = sorted(set([0, 1, writes - 1] + [rng.randrange(writes) for _ in range(3)]
+                            + [rng.randrange(writes // 2, writes) for _ in range(4 if crowded else 0)]))
         for n in points:
             for torn in (False, True):
                 shutil.copy(pristine, img)

@@ -5,7 +5,8 @@
  * a time, with the volume inhibited.  Per file:
  *
  *   1. find the smallest free run that holds the data plus the extension
- *      blocks the file needs (best fit); no fit -> the file is skipped
+ *      blocks the file needs (best fit); no fit -> the file waits for the
+ *      second pass, see below
  *   2. copy the data blocks into the run (OFS: next-pointers and
  *      checksums patched), read every block back and compare
  *   3. write the new extension blocks into the run
@@ -20,6 +21,16 @@
  * header, never both, so the FFS validator can only ever find leaked
  * blocks, which it frees.  A torn header write is repaired from the
  * journal on the next run.
+ *
+ * The second pass makes room for the files that found none: it picks the
+ * stretch of the volume that can be cleared with the least copying, moves
+ * what is in it elsewhere, then moves the file in.  A contiguous file goes
+ * aside as a whole, by the steps above, and stays contiguous.  The pieces of
+ * a file that is fragmented anyway go wherever blocks are free (not on OFS,
+ * where each data block names the next one); there the commit is the rewrite
+ * of the header or extension block that lists them, journaled the same way.
+ * Files that cannot be made contiguous at all are at last written into the
+ * largest free runs if that leaves clearly fewer pieces.
  *
  * File headers, directories and the volume identity never move or change,
  * so locks held on the volume survive the inhibit / uninhibit cycle.
@@ -55,13 +66,13 @@ struct FfsDefragStats {
     ULONG cand_blocks;       /* their data blocks */
     ULONG moved;             /* files made contiguous */
     ULONG moved_blocks;
-    ULONG skipped_space;     /* no free run large enough */
-    ULONG needs_room;        /* dry run: files that need room made first (PFS3) */
-    ULONG moved_aside;       /* runs moved out of the way to make room (PFS3) */
+    ULONG skipped_space;     /* no room for them, or none could be made */
+    ULONG needs_room;        /* dry run: files that need room made first */
+    ULONG moved_aside;       /* runs (FFS: files) moved out of the way to make room */
     ULONG moved_aside_blocks;
     ULONG skipped_error;     /* unreadable / inconsistent file */
     ULONG skipped_open;      /* fragmented but open (locked) in the handler */
-    ULONG repaired;          /* headers restored from the journal */
+    ULONG repaired;          /* headers and extension blocks restored from the journal */
     BOOL  needs_validation;  /* bitmap flag left invalid on purpose */
     BOOL  aborted;           /* stopped by the caller between files */
 };

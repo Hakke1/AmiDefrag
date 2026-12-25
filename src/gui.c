@@ -772,7 +772,7 @@ static void defragment(struct Gui *g)
         GS(MSG_FFS_WARNING_BODY),
         g->map.volname, v->dosname, (unsigned long)st.candidates, (unsigned long)st.cand_blocks,
         (unsigned long)st.moved, (unsigned long)(st.skipped_space + st.needs_room),
-        v->fskind == FS_PFS ? GS(MSG_FFS_WARNING_PFS_ROOM_SUFFIX) : "");
+        st.needs_room ? GS(MSG_FFS_WARNING_PFS_ROOM_SUFFIX) : "");
     if (ask(g, GS(MSG_WARNING_TITLE), body, GS(MSG_BACKUP_DEFRAGMENT_CANCEL)) != 1) {
         set_status(g, GS(MSG_CANCELLED));
         BlockDev_Close(bd);
