@@ -39,6 +39,41 @@ UBYTE FsMap_Cell(const struct FsMap *m, ULONG first, ULONG n)
     return best;
 }
 
+void FsMap_GridFit(struct MapGrid *gr, ULONG nblocks, ULONG width, ULONG height, UWORD pitch)
+{
+    ULONG cols = width / pitch, rows = height / pitch, c, best = 0;
+
+    gr->nblocks = nblocks;
+    gr->cols = (UWORD)cols;  gr->rows = (UWORD)rows;
+    gr->pitch_x = gr->pitch_y = pitch;
+    gr->cells = cols * rows;
+    if (nblocks >= gr->cells) return;
+
+    /* One block per cell: of all column counts take the one that gives the
+     * largest cells, as long as they stay roughly square. */
+    gr->cells = nblocks;
+    for (c = 1; c <= cols; c++) {
+        ULONG r = (nblocks + c - 1) / c, px = width / c, py;
+        if (r == 0 || r > rows) continue;
+        py = height / r;
+        if (3 * px > 4 * py || 3 * py > 4 * px || px * py <= best) continue;
+        best = px * py;
+        gr->cols = (UWORD)c;      gr->rows = (UWORD)r;
+        gr->pitch_x = (UWORD)px;  gr->pitch_y = (UWORD)py;
+    }
+}
+
+ULONG FsMap_GridBlock(const struct MapGrid *gr, ULONG i)
+{
+    return gr->cells ? (ULONG)((UQUAD)i * gr->nblocks / gr->cells) : 0;
+}
+
+ULONG FsMap_GridCell(const struct MapGrid *gr, ULONG blk)
+{
+    /* the last i with i * nblocks / cells <= blk */
+    return gr->nblocks ? (ULONG)((((UQUAD)blk + 1) * gr->cells - 1) / gr->nblocks) : 0;
+}
+
 void FsMap_Recount(struct FsMap *m)
 {
     ULONG i;

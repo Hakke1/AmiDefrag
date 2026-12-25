@@ -106,6 +106,47 @@ static BOOL pf_journal_io(void *ud, BOOL write, ULONG off, void *buf, ULONG len)
     }
 }
 
-static const struct FfsDefragPlatform host_pf   = { pf_inhibit, pf_create_journal, pf_delete_journal, NULL, pf_journal_io };
-static const struct FfsDefragPlatform host_pf_iv = { pf_inhibit, pf_create_journal, pf_delete_journal, NULL, NULL };
+/* image /path/img.adf -> /path/img.adf.AmiDefrag-backup.adf, raw disk
+ * /dev/fd0 -> /var/tmp/amidefrag-fd0-backup.adf */
+static BOOL pf_find_backup(void *ud, const struct VolumeInfo *v, ULONG bytes, char *path, ULONG pathlen)
+{
+    const char *base = g_image[0] ? g_image : (strncmp(v->devname, "FILE:", 5) == 0 ? v->devname + 5 : v->devname);
+    int k, n;
+    (void)ud; (void)bytes;
+    for (k = 1; k < 10; k++) {
+        char no[8] = "";
+        if (k > 1) snprintf(no, sizeof(no), "-%d", k);
+        if (strncmp(base, "/dev/", 5) == 0) n = snprintf(path, pathlen, "/var/tmp/amidefrag-%s-backup%s.adf", strrchr(base, '/') + 1, no);
+        else                                n = snprintf(path, pathlen, "%s.AmiDefrag-backup%s.adf", base, no);
+        if (n < 0 || (ULONG)n >= pathlen) return FALSE;
+        if (access(path, F_OK) != 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL pf_delete_backup(void *ud, const char *path) { (void)ud; return unlink(path) == 0; }
+
+static BOOL pf_save_backup(void *ud, const char *path, UBYTE *const *chunk, ULONG chunk_bytes, ULONG total,
+                           char *err, ULONG errlen)
+{
+    int   fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+    ULONG i, at, len;
+    BOOL  ok = fd >= 0;
+    for (i = at = 0; ok && at < total; i++, at += len) {
+        len = total - at < chunk_bytes ? total - at : chunk_bytes;
+        ok = write(fd, chunk[i], len) == (ssize_t)len;
+    }
+    if (ok) ok = fsync(fd) == 0;
+    if (fd >= 0) close(fd);
+    if (!ok) {
+        if (err) snprintf(err, errlen, "cannot save %.90s, nothing changed", path);
+        if (fd >= 0) pf_delete_backup(ud, path);
+    }
+    return ok;
+}
+
+static const struct FfsDefragPlatform host_pf   = { pf_inhibit, pf_create_journal, pf_delete_journal, NULL, pf_journal_io, NULL,
+                                                    pf_find_backup, pf_save_backup, pf_delete_backup };
+static const struct FfsDefragPlatform host_pf_iv = { pf_inhibit, pf_create_journal, pf_delete_journal, NULL, NULL, NULL,
+                                                     pf_find_backup, pf_save_backup, pf_delete_backup };
 const struct FfsDefragPlatform *FfsDefrag_DefaultPlatform(void) { return in_volume() ? &host_pf_iv : &host_pf; }

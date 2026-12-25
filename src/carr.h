@@ -7,7 +7,8 @@
  * the PFS3 room-making pass keeps a table of every data run on the
  * volume (about 100,000 entries on a 1 GB torture volume) and changes it
  * once per run moved aside; as one flat array that was 112 GB of memmove
- * per run, hours of 68000 time.
+ * per run, hours of 68000 time.  The FFS engine keeps its table of files'
+ * block ranges in one too.
  *
  * Positions are (chunk, slot) pairs.  A change at a position leaves every
  * position before it valid; positions after it must be looked up again.

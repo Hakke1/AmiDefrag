@@ -41,6 +41,10 @@ Windows never did that. It moves one file at a time through a filesystem
 call, and the filesystem commits each move atomically, so the volume is
 valid at every instant. AmiDefrag follows that model.
 
+Floppy disks are the exception, on request: they are often too full to be
+defragmented file by file, so AmiDefrag can also rearrange them as a whole,
+the classic way, after saving the disk as an image file (see *Floppy disks*).
+
 ## What it does today
 
 * Lists the partitions in the DOS device list (name, volume, filesystem,
@@ -76,14 +80,45 @@ volumes, hard links skipped as headers only), PFS3 `PFS\x`/`PDS\x`
   either the old or the new copy referenced, never both, so the FFS
   validator can only find leaked blocks, which it frees. A torn header or
   root write is repaired from the journal on the next run (the root is
-  found again by scanning for the journal file's header). Only files in
-  more than one run are touched; free space is not consolidated yet on
-  FFS (the PFS3 engine's room-making pass is not ported).
+  found again by scanning for the journal file's header).
+  Files with no free run large enough get room made for them in a second
+  pass, smallest first: of all stretches between the blocks that never
+  move (headers, directories, bitmap, open files) the engine takes the one
+  that can be cleared with the least copying, checks on paper that
+  everything in it has a place elsewhere, moves it there and the file in.
+  A contiguous file goes aside as a whole and stays contiguous. Pieces of a
+  file that is fragmented anyway go wherever blocks are free, so such a
+  file can get more pieces until its own turn comes; the commit is then the
+  rewrite of the one header or extension block that lists them, journaled
+  the same way. On OFS every data block names the next one, so there
+  fragmented files are not moved aside. What still cannot be contiguous is
+  written into the largest free runs if that saves at least a quarter of
+  its pieces, and reported as skipped. A nearly full disk can therefore
+  end with a few fragmented files, some in more pieces than before, but
+  never with a contiguous file split.
   Verified by `test/ffsfuzz.py`: random xdftool images across all DOS
-  types, crash and torn-sector injection after random writes, then
+  types, every other one nearly full, crash and torn-sector injection after random writes, then
   validator + rerun, with every file's md5 checked and the bitmap
   cross-checked; and by a byte-identical differential run of the m68k
   binary under vamos against the Linux build.
+* **Floppy disks** (`src/ffs_pack.c`) — moving a file needs free space for
+  a second copy of it, which a full floppy does not have, and on OFS a
+  file cannot be moved in parts. For OFS/FFS disks up to 2 MB
+  (`DOS\0`-`DOS\5`, not the boot volume) the Defragment requester therefore
+  offers *Rearrange* next to *File by file*. It reads the whole disk into
+  memory (about 1 MB for a DD disk), gives every block a new place, and
+  writes back the cylinders that differ: files in one piece at both ends of
+  the disk, directories and file headers together behind the root block in
+  listing order, the free space in one piece. The disk is **not** valid
+  while it is being written, so: a disk with a read error, an invalid
+  bitmap or anything inconsistent is refused; every pointer of the new disk
+  is checked in memory first; the old disk is saved as an ADF file next to
+  AmiDefrag or on `SYS:` (never in `RAM:`) and read back before the first
+  write; everything is read back at the end; an error puts the old contents
+  back from memory. After a crash or a power cut
+  `AmiDefrag DF0: RESTORE <file>` writes the ADF back. It is deleted only
+  after a good run. Objects somebody has a lock on, and used blocks nothing
+  refers to, keep their place.
 * **SFS** (implemented, `src/sfs_defrag.c`) — the SmartFilesystem handler
   contains its own transaction-safe defragmenter, driven in single steps
   through the `ACTION_SFS_DEFRAGMENT_INIT` / `ACTION_SFS_DEFRAGMENT_STEP`
@@ -156,6 +191,7 @@ test/make_bigfrag.py --fs ffs   # 1 GB torture image (also pfs3 / sfs), see belo
 test/sfs_handler_defrag.py IMG --partition FRG2   # SFS engine check through amifuse (see file)
 python3 test/pfsfuzz.py 10              # PFS3 engine fuzz loop through the real pfs3aio (needs amifuse)
 make -C host check-index                # PFS3 bitmap setter + free-run index randomized check (plain gcc)
+make -C host check-grid                 # block map grid: every block in one square, the area filled (plain gcc)
 test/pfs_bigcheck.py IMG --partition FRG1   # PFS3 engine on a copy of a big image, handler-verified
 ```
 
@@ -170,7 +206,11 @@ GUI: run `AmiDefrag` from the Shell without arguments or from Workbench.
 Pick a volume, press **Analyze**. **Stop** ends a scan at once and a
 defragmentation after the file in flight has been committed, so the
 volume is consistent; the rest can be done in a later run. In the CLI,
-Ctrl-C does the same.
+Ctrl-C does the same. The underlined letter in a button is its keyboard
+shortcut. The window can be resized, and the map fills the space it gets:
+a bigger window shows more detail, and on a small volume such as a floppy
+every block has its own, larger square. On a screen with few colours the
+system, reserved and unknown blocks are squares with a dot in the middle.
 
 CLI (Amiga and Linux share the template):
 
@@ -184,6 +224,8 @@ AmiDefrag DH1: FILES                list the fragmented files (PFS3; all files w
 AmiDefrag DH1: DRYRUN               what DEFRAG would move, nothing written (FFS, PFS3)
 AmiDefrag DH1: DEFRAG               defragment (asks for YES unless FORCE)
 AmiDefrag SYS: DEFRAG LIVE          the boot volume, live mode (see below)
+AmiDefrag DF0: REARRANGE            a floppy as a whole (BACKUP=<file>: where to save it first)
+AmiDefrag DF0: RESTORE Work:x.adf   write a saved floppy back
 ```
 
 ### The boot volume

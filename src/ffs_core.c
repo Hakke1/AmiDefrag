@@ -72,35 +72,54 @@ void ffs_bm_set(struct FfsVol *v, ULONG blk, BOOL isfree)
     v->page_dirty[i / v->bpb] = 1;
 }
 
+BOOL ffs_bm_next_run(const struct FfsVol *v, ULONG *start, ULONG *len)
+{
+    /* A longword at a time: fully used words are skipped, fully free ones
+     * extend the run by 32, only mixed words are walked bit by bit. */
+    ULONG span = v->nblocks - v->reserved, i, s;
+    i = *start > v->reserved ? *start - v->reserved : 0;
+    while (i < span) {
+        ULONG w = v->bm[i >> 5] >> (i & 31);
+        if (w == 0) { i = (i | 31) + 1; continue; }
+        while (!(w & 1)) { w >>= 1; i++; }
+        break;
+    }
+    if (i >= span) return FALSE;
+    s = i;
+    while (i < span) {
+        ULONG w = v->bm[i >> 5];
+        if ((i & 31) == 0 && w == 0xFFFFFFFFUL) { i += 32; continue; }
+        if (!((w >> (i & 31)) & 1)) break;
+        i++;
+    }
+    if (i > span) i = span;
+    *start = s + v->reserved;
+    *len   = i - s;
+    return TRUE;
+}
+
+ULONG ffs_bm_find_run_ex(const struct FfsVol *v, ULONG need, ULONG ex_lo, ULONG ex_hi)
+{
+    ULONG at = 0, len, best = 0, best_len = 0xFFFFFFFFUL;
+    if (need == 0) return 0;
+    while (best_len != need && ffs_bm_next_run(v, &at, &len)) {
+        ULONG end = at + len, part;
+        if (end <= ex_lo || at >= ex_hi) {
+            if (len >= need && len < best_len) { best = at; best_len = len; }
+        } else {                                 /* the parts left and right of the zone */
+            part = ex_lo > at ? ex_lo - at : 0;
+            if (part >= need && part < best_len) { best = at; best_len = part; }
+            part = end > ex_hi ? end - ex_hi : 0;
+            if (part >= need && part < best_len) { best = ex_hi; best_len = part; }
+        }
+        at = end;
+    }
+    return best;
+}
+
 ULONG ffs_bm_find_run(const struct FfsVol *v, ULONG need)
 {
-    /* Best fit over the RAM bitmap, a longword at a time: fully used words
-     * end a run at once, fully free words extend it by 32, only mixed
-     * words are walked bit by bit.  Bits past the volume end are clear. */
-    ULONG span = v->nblocks - v->reserved;
-    ULONG li, run_start = 0, run_len = 0, best = 0, best_len = 0xFFFFFFFFUL;
-    if (need == 0) return 0;
-#define END_RUN() do { if (run_len >= need && run_len < best_len) { best = run_start; best_len = run_len; } run_len = 0; } while (0)
-    for (li = 0; li < v->bm_longs && best_len != need; li++) {
-        ULONG w = v->bm[li], base = li * 32;
-        if (w == 0) { if (run_len) END_RUN(); continue; }
-        if (w == 0xFFFFFFFFUL && base + 32 <= span) {
-            if (run_len == 0) run_start = base;
-            run_len += 32;
-            continue;
-        }
-        {
-            ULONG bit;
-            for (bit = 0; bit < 32; bit++) {
-                if (base + bit >= span) { if (run_len) END_RUN(); break; }
-                if (w & (1UL << bit)) { if (run_len == 0) run_start = base + bit; run_len++; }
-                else if (run_len) END_RUN();
-            }
-        }
-    }
-    if (run_len) END_RUN();
-#undef END_RUN
-    return best_len != 0xFFFFFFFFUL ? best + v->reserved : 0;
+    return ffs_bm_find_run_ex(v, need, 0, 0);
 }
 
 /* Rebuild page `page` from the RAM bitmap and write it. */

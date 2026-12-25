@@ -3,15 +3,21 @@
  *
  * Layout, top to bottom:
  *   listview   one line per partition (name, volume, filesystem, size)
- *   buttons    Analyze | Rescan | Defragment (disabled until an engine
- *              exists) - the close gadget quits
+ *   buttons    Analyze | Rescan | Defragment | Stop | About, each with the
+ *              keyboard shortcut underlined in its label - the close
+ *              gadget quits
  *   map        the block grid: cell = FsMap_Cell() over a run of blocks,
- *              drawn as small filled squares, Windows-defrag style
+ *              drawn as small filled squares, Windows-defrag style; a
+ *              small volume gets larger squares (FsMap_GridFit)
  *   legend     one swatch per class
- *   status     progress while scanning, the summary afterwards
+ *   status     progress while scanning, the summary afterwards (two lines)
  *
- * The scan runs synchronously; its progress callback drains the window's
- * message port so the close gadget still works and cancels the scan.
+ * The window can be resized at any time; layout() rebuilds the gadgets for
+ * the new size and the map takes all the space the rest does not need.
+ *
+ * Scans and defragmentations run synchronously; their callbacks drain the
+ * window's message port (drain_msgs), so Stop, the close gadget, the volume
+ * list and resizing keep working meanwhile.
  */
 #include <exec/types.h>
 #include <exec/memory.h>
@@ -35,6 +41,7 @@
 #include "volume.h"
 #include "fsmap.h"
 #include "ffs_defrag.h"
+#include "ffs_pack.h"
 #include "pfs_defrag.h"
 #include "sfs_defrag.h"
 #include "gui.h"
@@ -45,14 +52,17 @@ extern struct GfxBase *GfxBase;
 
 enum { GID_LIST = 1, GID_ANALYZE, GID_RESCAN, GID_DEFRAG, GID_STOP, GID_ABOUT };
 
-#define CELL   5          /* square size in pixels */
-#define PITCH  6          /* square + gap */
+#define PITCH  6          /* map square + gap in pixels, at least */
+#define PAD    6          /* space around the gadgets */
+#define LIST_ROWS     4   /* volume list: rows it always has */
+#define MIN_MAP_ROWS  6   /* map rows left at the smallest window size */
 
 struct Gui {
     struct Screen  *scr;
     APTR            vi;
     struct Window  *win;
     struct Gadget  *glist, *lv_gad, *analyze_gad, *defrag_gad, *stop_gad;
+    BOOL            analyze_on, defrag_on, stop_on;    /* button states, kept over a relayout */
     struct List     labels;
     struct Node     nodes[MAX_VOLUMES];
     char            texts[MAX_VOLUMES][96];
@@ -60,10 +70,13 @@ struct Gui {
     WORD            selected;
     /* geometry */
     UWORD fh, baseline, bor_l, bor_t;
-    UWORD map_x, map_y, map_w, map_h, cols, rows;
-    UWORD legend_y, status_y, win_w, win_h;
-    /* pens */
-    LONG  pen[BLK_CLASSES];
+    UWORD map_x, map_y, map_w, map_h;
+    UWORD grid_x, grid_y;        /* top left cell */
+    struct MapGrid grid;
+    UWORD legend_y, status_y;
+    UWORD win_w, win_h;          /* window size the layout was made for */
+    /* pens: a square in pen[], with a centre in mark[] where that differs */
+    LONG  pen[BLK_CLASSES], mark[BLK_CLASSES];
     BOOL  pen_obtained[BLK_CLASSES];
     /* state */
     struct FsMap map;
@@ -73,12 +86,23 @@ struct Gui {
     BOOL  scanning;
     BOOL  stop;                  /* Stop button pressed during a scan or run */
     char  status[300];
+    BOOL  status_wrap;           /* it may take a second line */
+    UWORD status_lines;          /* lines the layout has for it: 1 or 2 */
     ULONG last_pct;
 };
 
 /* ------------------------------------------------------------------ */
 /* pens                                                                */
 /* ------------------------------------------------------------------ */
+
+static void release_pens(struct Gui *g)
+{
+    UWORD i;
+    for (i = 0; i < BLK_CLASSES; i++) {
+        if (g->pen_obtained[i]) ReleasePen(g->scr->ViewPort.ColorMap, g->pen[i]);
+        g->pen_obtained[i] = FALSE;
+    }
+}
 
 static void obtain_pens(struct Gui *g)
 {
@@ -91,70 +115,133 @@ static void obtain_pens(struct Gui *g)
         { 0x00000000, 0xBBBBBBBB, 0xBBBBBBBB },   /* reserved: cyan (grey = window bg) */
         { 0xFFFFFFFF, 0xDDDDDDDD, 0x00000000 },   /* unknown: yellow  */
     };
-    /* 4-colour fallback: WB pens 0 grey 1 black 2 white 3 blue */
-    static const LONG fallback[BLK_CLASSES] = { 2, 3, 1, 0, 0, 1 };
-    UWORD i;
-    BOOL deep = (GfxBase->LibNode.lib_Version >= 39) &&
-                (g->scr->RastPort.BitMap->Depth >= 3) && g->scr->ViewPort.ColorMap;
+    LONG shine = 2, shadow = 1, fill = 3, back = 0;     /* standard Workbench pens */
+    struct DrawInfo *dri = GetScreenDrawInfo(g->scr);
+    UWORD i, j;
+    BOOL distinct = (GfxBase->LibNode.lib_Version >= 39) &&
+                    (g->scr->RastPort.BitMap->Depth >= 3) && g->scr->ViewPort.ColorMap;
 
-    for (i = 0; i < BLK_CLASSES; i++) {
-        g->pen[i] = fallback[i];
-        g->pen_obtained[i] = FALSE;
-        if (deep) {
+    if (dri) {
+        if (dri->dri_NumPens > BACKGROUNDPEN) {
+            shine  = dri->dri_Pens[SHINEPEN];
+            shadow = dri->dri_Pens[SHADOWPEN];
+            fill   = dri->dri_Pens[FILLPEN];
+            back   = dri->dri_Pens[BACKGROUNDPEN];
+        }
+        FreeScreenDrawInfo(g->scr, dri);
+    }
+
+    if (distinct) {
+        for (i = 0; i < BLK_CLASSES; i++) {
             struct TagItem tags[] = { { OBP_Precision, PRECISION_GUI }, { TAG_DONE, 0 } };
             LONG p = ObtainBestPenA(g->scr->ViewPort.ColorMap, wish[i][0], wish[i][1], wish[i][2], tags);
-            if (p >= 0) { g->pen[i] = p; g->pen_obtained[i] = TRUE; }
+            if (p < 0) { distinct = FALSE; break; }
+            g->pen[i] = g->mark[i] = p;
+            g->pen_obtained[i] = TRUE;
         }
+        /* a palette without free pens hands out the same pen twice, or the
+         * window background: then two classes look the same or one is gone */
+        for (i = 0; distinct && i < BLK_CLASSES; i++) {
+            if (g->pen[i] == back) distinct = FALSE;
+            for (j = 0; j < i; j++) if (g->pen[i] == g->pen[j]) distinct = FALSE;
+        }
+        if (distinct) return;
+        release_pens(g);
     }
-}
 
-static void release_pens(struct Gui *g)
-{
-    UWORD i;
-    for (i = 0; i < BLK_CLASSES; i++)
-        if (g->pen_obtained[i]) ReleasePen(g->scr->ViewPort.ColorMap, g->pen[i]);
+    /* Few colours: three pens stand out from the background, so the six
+     * classes are three solid squares and three with a centre in another
+     * pen.  Free, data and fragmented are the solid ones. */
+    g->pen[BLK_FREE] = shine;   g->mark[BLK_FREE] = shine;
+    g->pen[BLK_DATA] = fill;    g->mark[BLK_DATA] = fill;
+    g->pen[BLK_FRAG] = shadow;  g->mark[BLK_FRAG] = shadow;
+    g->pen[BLK_META] = fill;    g->mark[BLK_META] = shine;
+    g->pen[BLK_RESV] = shine;   g->mark[BLK_RESV] = fill;
+    g->pen[BLK_UNKN] = shadow;  g->mark[BLK_UNKN] = shine;
 }
 
 /* ------------------------------------------------------------------ */
 /* drawing                                                             */
 /* ------------------------------------------------------------------ */
 
-static void draw_text_line(struct Gui *g, UWORD y, const char *s)
+/* How many of the first len characters of s fit in width pixels. */
+static UWORD fit_chars(struct RastPort *rp, const char *s, UWORD len, WORD width)
 {
-    struct RastPort *rp = g->win->RPort;
-    UWORD x = g->bor_l + 4;
-    SetAPen(rp, 0);
-    RectFill(rp, x, y, g->win_w - g->win->BorderRight - 1, y + g->fh - 1);
-    SetAPen(rp, 1);
-    SetDrMd(rp, JAM1);
-    Move(rp, x, y + g->baseline);
-    Text(rp, (CONST_STRPTR)s, strlen(s));
+    while (len > 0 && TextLength(rp, (CONST_STRPTR)s, len) > width) len--;
+    return len;
 }
 
-static void set_status(struct Gui *g, const char *s)
+/* First and last pixel column for text lines. */
+static WORD text_left(const struct Gui *g)  { return (WORD)(g->bor_l + 4); }
+static WORD text_right(const struct Gui *g) { return (WORD)(g->win_w - g->win->BorderRight - 5); }
+
+/* The status text on the line or two it has, broken at a space; what does
+ * not fit ends in "...". */
+static void draw_status(struct Gui *g)
 {
-    strncpy(g->status, s, sizeof(g->status) - 1);
-    draw_text_line(g, g->status_y, g->status);
+    static const char dots[] = "...";
+    struct RastPort *rp = g->win->RPort;
+    const char *s = g->status;
+    WORD  x = text_left(g), width = (WORD)(text_right(g) - x + 1);
+    UWORD len = strlen(s), line;
+
+    SetDrMd(rp, JAM1);
+    SetAPen(rp, 0);
+    RectFill(rp, x, g->status_y, text_right(g), g->status_y + g->status_lines * g->fh - 1);
+    SetAPen(rp, 1);
+    for (line = 0; line < g->status_lines && len > 0; line++) {
+        UWORD n = fit_chars(rp, s, len, width);
+        BOOL  cut = FALSE;
+        if (n < len) {
+            if (line + 1 < g->status_lines) {
+                UWORD b = n;
+                while (b > 0 && s[b] != ' ') b--;
+                if (b > 0) n = b;
+            } else {
+                n = fit_chars(rp, s, len, (WORD)(width - TextLength(rp, (CONST_STRPTR)dots, 3)));
+                cut = TRUE;
+            }
+        }
+        Move(rp, x, g->status_y + line * g->fh + g->baseline);
+        Text(rp, (CONST_STRPTR)s, n);
+        if (cut) Text(rp, (CONST_STRPTR)dots, 3);
+        s += n; len -= n;
+        while (len > 0 && *s == ' ') { s++; len--; }
+    }
+}
+
+/* One square of class c: a map cell or a legend swatch. */
+static void draw_square(struct Gui *g, WORD x, WORD y, WORD w, WORD h, UBYTE c)
+{
+    struct RastPort *rp = g->win->RPort;
+    SetAPen(rp, g->pen[c]);
+    RectFill(rp, x, y, x + w - 1, y + h - 1);
+    if (g->mark[c] != g->pen[c]) {
+        WORD mx = (WORD)((w + 2) / 5), my = (WORD)((h + 2) / 5);   /* 1 for the smallest cell */
+        SetAPen(rp, g->mark[c]);
+        RectFill(rp, x + mx, y + my, x + w - 1 - mx, y + h - 1 - my);
+    }
 }
 
 static void draw_legend(struct Gui *g)
 {
     struct RastPort *rp = g->win->RPort;
-    UWORD x = g->bor_l + 4, y = g->legend_y;
+    WORD x = text_left(g), y = g->legend_y, right = text_right(g), sw = (WORD)(g->fh - 2);
     UBYTE c;
+    SetDrMd(rp, JAM1);
     SetAPen(rp, 0);
-    RectFill(rp, x, y, g->win_w - g->win->BorderRight - 1, y + g->fh - 1);
+    RectFill(rp, x, y, right, y + g->fh - 1);
     for (c = 0; c < BLK_CLASSES; c++) {
         const char *nm = FsMap_ClassName(c);
-        UWORD w;
-        SetAPen(rp, g->pen[c]);
-        RectFill(rp, x, y + 1, x + g->fh - 3, y + g->fh - 2);
+        UWORD len = strlen(nm);
+        WORD  w   = TextLength(rp, (CONST_STRPTR)nm, len);
+        if (x + g->fh + 2 + w - 1 > right) break;      /* no room for this one */
+        draw_square(g, x, (WORD)(y + 1), sw, sw, c);
         SetAPen(rp, 1);
         Move(rp, x, y + g->fh - 1); Draw(rp, x + g->fh - 2, y + g->fh - 1); Draw(rp, x + g->fh - 2, y + 1);
         x += g->fh + 2;
         Move(rp, x, y + g->baseline);
-        Text(rp, (CONST_STRPTR)nm, strlen(nm));
-        w = TextLength(rp, (CONST_STRPTR)nm, strlen(nm));
+        Text(rp, (CONST_STRPTR)nm, len);
         x += w + 12;
     }
 }
@@ -168,20 +255,60 @@ static void draw_map_frame(struct Gui *g)
     RectFill(rp, g->map_x, g->map_y, g->map_x + g->map_w - 1, g->map_y + g->map_h - 1);
 }
 
+/* Work out the grid for the map at hand and centre it in the map area. */
+static void fit_grid(struct Gui *g)
+{
+    struct MapGrid *gr = &g->grid;
+    /* + 1: the last column and row need no gap after them */
+    FsMap_GridFit(gr, g->have_map ? g->map.nblocks : 0, g->map_w + 1, g->map_h + 1, PITCH);
+    g->grid_x = g->map_x + (g->map_w + 1 - gr->cols * gr->pitch_x) / 2;
+    g->grid_y = g->map_y + (g->map_h + 1 - gr->rows * gr->pitch_y) / 2;
+}
+
+static void draw_cells(struct Gui *g, ULONG first_cell, ULONG last_cell)
+{
+    const struct MapGrid *gr = &g->grid;
+    ULONG i, blk, next, step, frac, err;
+    if (!g->have_map || gr->cells == 0) return;
+    if (last_cell >= gr->cells) last_cell = gr->cells - 1;
+    /* FsMap_GridBlock() for each cell, stepped to save its 64-bit division */
+    step = gr->nblocks / gr->cells;
+    frac = gr->nblocks % gr->cells;
+    err  = (ULONG)((UQUAD)first_cell * frac % gr->cells);
+    blk  = FsMap_GridBlock(gr, first_cell);
+    for (i = first_cell; i <= last_cell; i++, blk = next) {
+        next = blk + step;
+        err += frac;
+        if (err >= gr->cells) { err -= gr->cells; next++; }
+        draw_square(g, (WORD)(g->grid_x + (i % gr->cols) * gr->pitch_x),
+                       (WORD)(g->grid_y + (i / gr->cols) * gr->pitch_y),
+                       (WORD)(gr->pitch_x - 1), (WORD)(gr->pitch_y - 1),
+                       FsMap_Cell(&g->map, blk, next - blk));
+    }
+}
+
 static void draw_map(struct Gui *g)
 {
-    struct RastPort *rp = g->win->RPort;
-    ULONG cells = (ULONG)g->cols * g->rows, per, i;
-    if (!g->have_map || cells == 0) return;
-    per = (g->map.nblocks + cells - 1) / cells;
-    if (per == 0) per = 1;
-    for (i = 0; i * per < g->map.nblocks; i++) {
-        UBYTE c = FsMap_Cell(&g->map, i * per, per);
-        UWORD cx = g->map_x + (i % g->cols) * PITCH;
-        UWORD cy = g->map_y + (i / g->cols) * PITCH;
-        SetAPen(rp, g->pen[c]);
-        RectFill(rp, cx, cy, cx + CELL - 1, cy + CELL - 1);
-    }
+    draw_cells(g, 0, 0xFFFFFFFFUL);
+}
+
+static UWORD lines_wanted(struct Gui *g)
+{
+    WORD width = (WORD)(text_right(g) - text_left(g) + 1);
+    return g->status_wrap && TextLength(g->win->RPort, (CONST_STRPTR)g->status, strlen(g->status)) > width ? 2 : 1;
+}
+
+/* From the bottom up: status, legend, and the map takes what is left below
+ * map_y. */
+static void place_map(struct Gui *g)
+{
+    WORD map_h;
+    g->status_lines = lines_wanted(g);
+    g->status_y = g->win_h - g->win->BorderBottom - PAD / 2 - g->status_lines * g->fh;
+    g->legend_y = g->status_y - g->fh - 4;
+    map_h       = (WORD)(g->legend_y - PAD / 2 - 2 - g->map_y);
+    g->map_h    = map_h > 0 ? map_h : 1;         /* huge font on a small screen */
+    fit_grid(g);
 }
 
 static void redraw_all(struct Gui *g)
@@ -189,48 +316,59 @@ static void redraw_all(struct Gui *g)
     draw_map_frame(g);
     draw_map(g);
     draw_legend(g);
-    draw_text_line(g, g->status_y, g->status);
+    draw_status(g);
 }
 
-static void draw_cells(struct Gui *g, ULONG first_cell, ULONG last_cell)
+static void show_status(struct Gui *g, const char *s, BOOL wrap)
 {
-    struct RastPort *rp = g->win->RPort;
-    ULONG cells = (ULONG)g->cols * g->rows, per, i;
-    if (!g->have_map || cells == 0) return;
-    per = (g->map.nblocks + cells - 1) / cells;
-    if (per == 0) per = 1;
-    if (last_cell >= cells) last_cell = cells - 1;
-    for (i = first_cell; i <= last_cell && i * per < g->map.nblocks; i++) {
-        UBYTE c = FsMap_Cell(&g->map, i * per, per);
-        UWORD cx = g->map_x + (i % g->cols) * PITCH;
-        UWORD cy = g->map_y + (i / g->cols) * PITCH;
-        SetAPen(rp, g->pen[c]);
-        RectFill(rp, cx, cy, cx + CELL - 1, cy + CELL - 1);
-    }
+    strncpy(g->status, s, sizeof(g->status) - 1);
+    g->status_wrap = wrap;
+    if (lines_wanted(g) == g->status_lines) { draw_status(g); return; }
+    place_map(g);
+    SetAPen(g->win->RPort, 0);
+    SetDrMd(g->win->RPort, JAM1);
+    RectFill(g->win->RPort, g->bor_l, g->map_y - 2, g->win_w - g->win->BorderRight - 1,
+             g->win_h - g->win->BorderBottom - 1);
+    redraw_all(g);
 }
+
+/* A result or an error: it stays, so when it is too long for one line the
+ * map gives up a little height for a second one. */
+static void set_status(struct Gui *g, const char *s)   { show_status(g, s, TRUE); }
+/* A passing message: always one line, so the map holds still. */
+static void set_progress(struct Gui *g, const char *s) { show_status(g, s, FALSE); }
 
 /* Repaint the cells covering blocks [blk, blk+n). */
 static void draw_blocks(struct Gui *g, ULONG blk, ULONG n)
 {
-    ULONG cells = (ULONG)g->cols * g->rows, per;
-    if (!g->have_map || cells == 0 || n == 0) return;
-    per = (g->map.nblocks + cells - 1) / cells;
-    if (per == 0) per = 1;
-    draw_cells(g, blk / per, (blk + n - 1) / per);
+    if (!g->have_map || n == 0) return;
+    draw_cells(g, FsMap_GridCell(&g->grid, blk), FsMap_GridCell(&g->grid, blk + n - 1));
+}
+
+static void set_enabled(struct Gui *g, struct Gadget *gad, BOOL on)
+{
+    struct TagItem t[] = { { GA_Disabled, !on }, { TAG_DONE, 0 } };
+    if (gad) GT_SetGadgetAttrsA(gad, g->win, NULL, t);
+}
+
+static void set_analyze_enabled(struct Gui *g, BOOL on)
+{
+    g->analyze_on = on;
+    set_enabled(g, g->analyze_gad, on);
 }
 
 static void set_defrag_enabled(struct Gui *g, BOOL on)
 {
-    struct TagItem t[] = { { GA_Disabled, !on }, { TAG_DONE, 0 } };
-    GT_SetGadgetAttrsA(g->defrag_gad, g->win, NULL, t);
+    g->defrag_on = on;
+    set_enabled(g, g->defrag_gad, on);
 }
 
 /* The Stop button is live only while a scan or a defragmentation runs. */
 static void set_stop_enabled(struct Gui *g, BOOL on)
 {
-    struct TagItem t[] = { { GA_Disabled, !on }, { TAG_DONE, 0 } };
-    g->stop = FALSE;
-    GT_SetGadgetAttrsA(g->stop_gad, g->win, NULL, t);
+    g->stop    = FALSE;
+    g->stop_on = on;
+    set_enabled(g, g->stop_gad, on);
 }
 
 /* ------------------------------------------------------------------ */
@@ -265,64 +403,157 @@ static void fill_labels(struct Gui *g)
     }
 }
 
+/* The list entry for the same partition with the same volume in it, or -1. */
+static WORD find_volume(const struct VolumeList *vl, const struct VolumeInfo *want)
+{
+    UWORD i;
+    for (i = 0; i < vl->count; i++) {
+        const struct VolumeInfo *v = &vl->v[i];
+        if (v->unit == want->unit && v->start_block == want->start_block &&
+            v->num_blocks == want->num_blocks && v->dostype == want->dostype &&
+            strcmp(v->devname, want->devname) == 0 && strcmp(v->dosname, want->dosname) == 0 &&
+            strcmp(v->volname, want->volname) == 0)
+            return (WORD)i;
+    }
+    return -1;
+}
+
+/* Read the DOS device list again.  Partitions can appear, go away and
+ * change places in it, so the selection and the map follow their volume; a
+ * map whose volume is gone is dropped, and Defragment with it. */
 static void rescan(struct Gui *g)
 {
     struct TagItem detach[] = { { GTLV_Labels, (ULONG)~0UL }, { TAG_DONE, 0 } };
-    GT_SetGadgetAttrsA(g->lv_gad, g->win, NULL, detach);
+    struct VolumeInfo sel, mapped;
+    BOOL had_sel = g->selected >= 0 && g->selected < (WORD)g->vols->count;
+
+    if (had_sel)     sel    = g->vols->v[g->selected];
+    if (g->have_map) mapped = g->vols->v[g->map_vol];
+
+    if (g->lv_gad) GT_SetGadgetAttrsA(g->lv_gad, g->win, NULL, detach);
     fill_labels(g);
-    g->selected = g->vols->count ? 0 : -1;
-    {
+    g->selected = had_sel ? find_volume(g->vols, &sel) : -1;
+    if (g->selected < 0 && g->vols->count) g->selected = 0;
+    if (g->have_map) {
+        g->map_vol = find_volume(g->vols, &mapped);
+        if (g->map_vol < 0) {
+            FsMap_Free(&g->map);
+            g->have_map = FALSE;
+            set_defrag_enabled(g, FALSE);
+            draw_map_frame(g);
+        }
+    }
+    if (g->lv_gad) {
         struct TagItem attach[] = { { GTLV_Labels, (ULONG)&g->labels },
                                     { GTLV_Selected, (ULONG)(g->selected < 0 ? ~0UL : (ULONG)g->selected) },
+                                    { g->selected < 0 ? TAG_IGNORE : GTLV_MakeVisible, (ULONG)g->selected },
                                     { TAG_DONE, 0 } };
         GT_SetGadgetAttrsA(g->lv_gad, g->win, NULL, attach);
     }
 }
 
 /* ------------------------------------------------------------------ */
+/* keyboard shortcuts                                                  */
+/* ------------------------------------------------------------------ */
+
+static UBYTE lower_latin1(UBYTE c)
+{
+    return ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7)) ? (UBYTE)(c + 32) : c;
+}
+
+/* The button whose label has this key underlined ("_Analyze"), 0 if none.
+ * Taken from the labels, so translated ones work too. */
+static UWORD button_for_key(UWORD code)
+{
+    static const WORD btn[][2] = {
+        { MSG_BTN_ANALYZE, GID_ANALYZE }, { MSG_BTN_RESCAN, GID_RESCAN }, { MSG_BTN_DEFRAGMENT, GID_DEFRAG },
+        { MSG_BTN_STOP, GID_STOP },       { MSG_BTN_ABOUT, GID_ABOUT },
+    };
+    UWORD i;
+    for (i = 0; i < sizeof(btn) / sizeof(btn[0]); i++) {
+        const char *p = GS(btn[i][0]);
+        while (*p && *p != '_') p++;
+        if (*p && p[1] && lower_latin1((UBYTE)p[1]) == lower_latin1((UBYTE)code)) return (UWORD)btn[i][1];
+    }
+    return 0;
+}
+
+/* The button a message presses, by mouse or by key; 0 for anything else. */
+static UWORD pressed_button(ULONG iclass, UWORD code, const struct Gadget *gad)
+{
+    if (iclass == IDCMP_GADGETUP && gad->GadgetID != GID_LIST) return gad->GadgetID;
+    if (iclass == IDCMP_VANILLAKEY) return button_for_key(code);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* scanning                                                            */
 /* ------------------------------------------------------------------ */
 
-static void handle_msg(struct Gui *g, ULONG iclass, UWORD code, struct Gadget *gad);
+static void relayout(struct Gui *g);
+
+static void refresh(struct Gui *g)
+{
+    GT_BeginRefresh(g->win);
+    /* after a resize relayout() draws everything for the new size anyway */
+    if (g->win->Width == g->win_w && g->win->Height == g->win_h) redraw_all(g);
+    GT_EndRefresh(g->win, TRUE);
+}
+
+/* Drain the window's messages while a scan or an engine runs.  Returns
+ * FALSE when it must stop (Stop button or close gadget); the engines stop
+ * between files / steps, so the item in flight is committed first, and
+ * stop_text (may be NULL) tells the user so. */
+static BOOL drain_msgs(struct Gui *g, const char *stop_text)
+{
+    struct IntuiMessage *imsg;
+    while ((imsg = GT_GetIMsg(g->win->UserPort)) != NULL) {
+        ULONG iclass = imsg->Class;
+        UWORD code   = imsg->Code;
+        struct Gadget *gad = (struct Gadget *)imsg->IAddress;
+        GT_ReplyIMsg(imsg);
+        if (iclass == IDCMP_CLOSEWINDOW) g->quit = TRUE;
+        else if (iclass == IDCMP_REFRESHWINDOW) refresh(g);
+        else if (iclass == IDCMP_GADGETUP && gad->GadgetID == GID_LIST) g->selected = (WORD)code;
+        else if (pressed_button(iclass, code, gad) == GID_STOP && !g->stop) {
+            g->stop = TRUE;
+            if (stop_text) set_progress(g, stop_text);
+        }
+    }
+    relayout(g);
+    return !g->quit && !g->stop;
+}
 
 static BOOL scan_progress(void *ud, ULONG done, ULONG total, const char *what)
 {
     struct Gui *g = (struct Gui *)ud;
-    struct IntuiMessage *imsg;
     ULONG pct = total ? (done >= total ? 100 : done * 100 / total) : 0xFFFF;
 
-    while ((imsg = GT_GetIMsg(g->win->UserPort)) != NULL) {
-        ULONG  iclass = imsg->Class;
-        UWORD  code   = imsg->Code;
-        struct Gadget *gad = (struct Gadget *)imsg->IAddress;
-        GT_ReplyIMsg(imsg);
-        if (iclass == IDCMP_CLOSEWINDOW) g->quit = TRUE;
-        else if (iclass == IDCMP_REFRESHWINDOW) { GT_BeginRefresh(g->win); redraw_all(g); GT_EndRefresh(g->win, TRUE); }
-        else if (iclass == IDCMP_GADGETUP && gad->GadgetID == GID_LIST) g->selected = (WORD)code;
-        else if (iclass == IDCMP_GADGETUP && gad->GadgetID == GID_STOP) g->stop = TRUE;
-    }
-    if (g->quit || g->stop) return FALSE;
+    if (!drain_msgs(g, NULL)) return FALSE;
     if (pct != g->last_pct) {
         char s[96];
         g->last_pct = pct;
         if (pct == 0xFFFF) AD_SNPRINTF(s, GS(MSG_GUI_PROGRESS_COUNT), what, (unsigned long)done);
         else               AD_SNPRINTF(s, GS(MSG_GUI_PROGRESS_PCT), what, (unsigned long)pct);
-        set_status(g, s);
+        set_progress(g, s);
     }
     return TRUE;
 }
 
-static void summarize(struct Gui *g)
+static void summarize(struct Gui *g, const char *suffix)
 {
     const struct FsMap *m = &g->map;
     char s[300], sz[24];
     ULONG p = m->files ? m->frag_files * 1000 / m->files : 0;
+    size_t n;
     Volume_SizeString(m->count[BLK_FREE], m->blocksize, sz, sizeof(sz));
     AD_SNPRINTF(s, GS(MSG_GUI_SUMMARY),
                 m->volname, (unsigned long)m->files, (unsigned long)m->frag_files,
                 (unsigned long)(p / 10), (unsigned long)(p % 10),
                 (unsigned long)m->extra_runs, sz,
                 m->note[0] ? " - " : "", m->note);
+    n = strlen(s);
+    snprintf(s + n, sizeof(s) - n, "%s", suffix);
     set_status(g, s);
 }
 
@@ -330,11 +561,10 @@ static void analyze(struct Gui *g)
 {
     struct VolumeInfo *v;
     struct BlockDev *bd;
-    struct TagItem dis[] = { { GA_Disabled, TRUE }, { TAG_DONE, 0 } };
-    struct TagItem ena[] = { { GA_Disabled, FALSE }, { TAG_DONE, 0 } };
+    WORD vol = g->selected;      /* the list stays live during the scan: a click there changes g->selected */
 
     if (g->selected < 0 || g->selected >= (WORD)g->vols->count) { set_status(g, GS(MSG_GUI_SELECT_FIRST)); return; }
-    v = &g->vols->v[g->selected];
+    v = &g->vols->v[vol];
     if (v->fskind == FS_UNKNOWN) { set_status(g, GS(MSG_GUI_UNSUPPORTED_FS)); return; }
 
     if (g->have_map) { FsMap_Free(&g->map); g->have_map = FALSE; }
@@ -348,27 +578,22 @@ static void analyze(struct Gui *g)
         set_status(g, s);
         return;
     }
-    GT_SetGadgetAttrsA(g->analyze_gad, g->win, NULL, dis);
+    set_analyze_enabled(g, FALSE);
     set_stop_enabled(g, TRUE);
     g->scanning = TRUE;
     g->last_pct = 0xFFFFFFFFUL;
     if (FsMap_Build(bd, v, &g->map, scan_progress, g)) {
         g->have_map = TRUE;
-        g->map_vol  = g->selected;
+        g->map_vol  = vol;
+        fit_grid(g);
         draw_map(g);
-        summarize(g);
-        /* FFS: only when there is a fragmented file to move.  SFS: the
-         * handler's defragmenter also packs files together, so it has
-         * work even when no file is fragmented. */
         /* Boot volume: say so on the status line and keep the button
          * enabled, so a click explains the refusal instead of a ghosted
          * button leaving the user guessing. */
-        if ((v->fskind == FS_FFS || v->fskind == FS_PFS) && v->is_boot) {
-            size_t n = strlen(g->status);
-            strncpy(g->status + n, GS(MSG_GUI_BOOT_SUFFIX), sizeof(g->status) - 1 - n);
-            g->status[sizeof(g->status) - 1] = 0;
-            draw_text_line(g, g->status_y, g->status);
-        }
+        summarize(g, (v->fskind == FS_FFS || v->fskind == FS_PFS) && v->is_boot ? GS(MSG_GUI_BOOT_SUFFIX) : "");
+        /* FFS: only when there is a fragmented file to move.  SFS: the
+         * handler's defragmenter also packs files together, so it has
+         * work even when no file is fragmented. */
         set_defrag_enabled(g, ((v->fskind == FS_FFS || v->fskind == FS_PFS) && g->map.frag_files > 0) ||
                               SfsDefrag_Available(v));
     } else {
@@ -378,7 +603,7 @@ static void analyze(struct Gui *g)
     }
     g->scanning = FALSE;
     set_stop_enabled(g, FALSE);
-    GT_SetGadgetAttrsA(g->analyze_gad, g->win, NULL, ena);
+    set_analyze_enabled(g, TRUE);
     BlockDev_Close(bd);
 }
 
@@ -388,27 +613,7 @@ static void analyze(struct Gui *g)
 
 static void defrag_log(void *ud, const char *line)
 {
-    set_status((struct Gui *)ud, line);
-}
-
-/* Drain the window's messages during an engine run.  Returns FALSE when
- * the run must stop (Stop button or close gadget); the engines stop
- * between files / steps, so the item in flight is committed first. */
-static BOOL drain_run_msgs(struct Gui *g, const char *stop_text)
-{
-    struct IntuiMessage *imsg;
-    while ((imsg = GT_GetIMsg(g->win->UserPort)) != NULL) {
-        ULONG iclass = imsg->Class;
-        struct Gadget *gad = (struct Gadget *)imsg->IAddress;
-        GT_ReplyIMsg(imsg);
-        if (iclass == IDCMP_CLOSEWINDOW) g->quit = TRUE;
-        else if (iclass == IDCMP_REFRESHWINDOW) { GT_BeginRefresh(g->win); redraw_all(g); GT_EndRefresh(g->win, TRUE); }
-        else if (iclass == IDCMP_GADGETUP && gad->GadgetID == GID_STOP && !g->stop) {
-            g->stop = TRUE;
-            set_status(g, stop_text);
-        }
-    }
-    return !g->quit && !g->stop;
+    set_progress((struct Gui *)ud, line);
 }
 
 /* FFS engine callback: a block range changed class (cls 0xFF = idle poll). */
@@ -419,7 +624,7 @@ static BOOL defrag_move(void *ud, ULONG blk, ULONG n, UBYTE cls)
         FsMap_SetRange(&g->map, blk, n, cls);
         draw_blocks(g, blk, n);
     }
-    return drain_run_msgs(g, GS(MSG_GUI_STOPPING_FILE));
+    return drain_msgs(g, GS(MSG_GUI_STOPPING_FILE));
 }
 
 /* Seconds since 1978 from a DateStamp, for elapsed-time display. */
@@ -439,7 +644,7 @@ struct SfsRunUi { struct Gui *g; ULONG t0, last_secs, moved; };
  * and in the SFS run that pointer is the SfsRunUi, not the Gui. */
 static void sfs_log(void *ud, const char *line)
 {
-    set_status(((struct SfsRunUi *)ud)->g, line);
+    set_progress(((struct SfsRunUi *)ud)->g, line);
 }
 
 static BOOL sfs_move(void *ud, ULONG src, ULONG dst, ULONG n)
@@ -460,9 +665,9 @@ static BOOL sfs_move(void *ud, ULONG src, ULONG dst, ULONG n)
         AD_SNPRINTF(s, GS(MSG_GUI_SFS_RUNNING), g->map.volname, mv,
                     (unsigned long)(secs / 60), (unsigned long)(secs % 60),
                     g->stop ? GS(MSG_GUI_SFS_STOPPING_SUFFIX) : "");
-        set_status(g, s);
+        set_progress(g, s);
     }
-    return drain_run_msgs(g, GS(MSG_GUI_STOPPING_STEP));
+    return drain_msgs(g, GS(MSG_GUI_STOPPING_STEP));
 }
 
 static LONG ask(struct Gui *g, const char *title, const char *body, const char *gadgets)
@@ -494,8 +699,6 @@ static void show_about(struct Gui *g)
         EasyRequestArgs(g->win, &es, NULL, NULL);
     }
 }
-
-static void analyze(struct Gui *g);
 
 /* SFS: drive the handler's own defragmenter, follow it on the map, then
  * analyze again for the real after-numbers. */
@@ -542,7 +745,7 @@ static void defragment_sfs(struct Gui *g, struct VolumeInfo *v)
     g->selected = g->map_vol;
     {
         struct TagItem t[] = { { GTLV_Selected, (ULONG)g->selected }, { TAG_DONE, 0 } };
-        GT_SetGadgetAttrsA(g->lv_gad, g->win, NULL, t);
+        if (g->lv_gad) GT_SetGadgetAttrsA(g->lv_gad, g->win, NULL, t);
     }
     analyze(g);
     if (!g->have_map) return;
@@ -563,7 +766,9 @@ static void defragment(struct Gui *g)
     struct BlockDev *bd;
     struct FfsDefragOpts  o;
     struct FfsDefragStats st;
-    char err[128], body[900];
+    const struct FfsDefragPlatform *pf = FfsDefrag_DefaultPlatform();
+    char err[160], body[1300], backup[200];
+    BOOL pack = FALSE;           /* rearrange the disk as a whole */
     LONG rc;
 
     if (!g->have_map || g->map_vol < 0 || g->map_vol >= (WORD)g->vols->count) return;
@@ -596,12 +801,24 @@ static void defragment(struct Gui *g)
         set_defrag_enabled(g, TRUE);
         return;
     }
-    AD_SNPRINTF(body,
-        GS(MSG_FFS_WARNING_BODY),
-        g->map.volname, v->dosname, (unsigned long)st.candidates, (unsigned long)st.cand_blocks,
-        (unsigned long)st.moved, (unsigned long)(st.skipped_space + st.needs_room),
-        v->fskind == FS_PFS ? GS(MSG_FFS_WARNING_PFS_ROOM_SUFFIX) : "");
-    if (ask(g, GS(MSG_WARNING_TITLE), body, GS(MSG_BACKUP_DEFRAGMENT_CANCEL)) != 1) {
+    if (FfsPack_Usable(v) && pf->find_backup(pf->ud, v, v->num_blocks * v->sector_size, backup, sizeof(backup))) {
+        AD_SNPRINTF(body, GS(MSG_PACK_WARNING_BODY), g->map.volname, v->dosname, (unsigned long)st.candidates,
+                    backup, (unsigned long)st.moved, (unsigned long)st.needs_room);
+        rc = ask(g, GS(MSG_WARNING_TITLE), body, GS(MSG_PACK_GADGETS));
+        pack = rc == 1;
+    } else {
+        AD_SNPRINTF(body,
+            GS(MSG_FFS_WARNING_BODY),
+            g->map.volname, v->dosname, (unsigned long)st.candidates, (unsigned long)st.cand_blocks,
+            (unsigned long)st.moved, (unsigned long)(st.skipped_space + st.needs_room),
+            st.needs_room ? GS(MSG_FFS_WARNING_PFS_ROOM_SUFFIX) : "");
+        if (FfsPack_Usable(v)) {
+            size_t n = strlen(body);
+            snprintf(body + n, sizeof(body) - n, GS(MSG_PACK_NO_BACKUP), (unsigned long)(v->num_blocks * v->sector_size / 1024));
+        }
+        rc = ask(g, GS(MSG_WARNING_TITLE), body, GS(MSG_BACKUP_DEFRAGMENT_CANCEL));
+    }
+    if (rc == 0) {
         set_status(g, GS(MSG_CANCELLED));
         BlockDev_Close(bd);
         set_defrag_enabled(g, TRUE);
@@ -613,12 +830,21 @@ static void defragment(struct Gui *g)
     set_stop_enabled(g, TRUE);
     {
         ULONG t0 = now_seconds(), secs;
-        rc = (v->fskind == FS_PFS ? PfsDefrag_Run : FfsDefrag_Run)
-                 (bd, v, &o, FfsDefrag_DefaultPlatform(), defrag_log, defrag_move, g, &st, err, sizeof(err));
+        if (pack) rc = FfsPack_Run(bd, v, &o, backup, pf, defrag_log, defrag_move, g, &st, err, sizeof(err));
+        else rc = (v->fskind == FS_PFS ? PfsDefrag_Run : FfsDefrag_Run)
+                      (bd, v, &o, pf, defrag_log, defrag_move, g, &st, err, sizeof(err));
         secs = now_seconds() - t0;
         g->scanning = FALSE;
         set_stop_enabled(g, FALSE);
         BlockDev_Close(bd);
+        if (pack && (rc == RETURN_ERROR || rc == RETURN_FAIL)) {     /* nothing changed, or disk damaged */
+            analyze(g);
+            if (rc == RETURN_ERROR) AD_SNPRINTF(body, "%s", err);
+            else AD_SNPRINTF(body, GS(MSG_PACK_DAMAGED_BODY), err, v->dosname, backup, v->dosname, v->dosname, backup);
+            set_status(g, err);
+            ask(g, GS(MSG_APPNAME), body, GS(MSG_OK));
+            return;
+        }
         if (rc != RETURN_FAIL && !st.needs_validation && !g->quit) {
             char moved[24], aside[24];
             Volume_SizeString(st.moved_blocks, g->map.blocksize, moved, sizeof(moved));
@@ -664,32 +890,161 @@ static void defragment(struct Gui *g)
 static void handle_msg(struct Gui *g, ULONG iclass, UWORD code, struct Gadget *gad)
 {
     switch (iclass) {
-    case IDCMP_CLOSEWINDOW:
-        g->quit = TRUE;
-        break;
-    case IDCMP_REFRESHWINDOW:
-        GT_BeginRefresh(g->win);
-        redraw_all(g);
-        GT_EndRefresh(g->win, TRUE);
-        break;
+    case IDCMP_CLOSEWINDOW:   g->quit = TRUE; break;
+    case IDCMP_REFRESHWINDOW: refresh(g); break;
     case IDCMP_GADGETUP:
-        switch (gad->GadgetID) {
-        case GID_LIST:    g->selected = (WORD)code; break;
-        case GID_ANALYZE: analyze(g); break;
-        case GID_RESCAN:  rescan(g); set_status(g, GS(MSG_GUI_LIST_REFRESHED)); break;
-        case GID_DEFRAG:  if (!g->scanning) defragment(g); break;
-        case GID_STOP:    break;   /* only meaningful inside a run; handled by the callbacks */
-        case GID_ABOUT:   show_about(g); break;
-        }
+        if (gad->GadgetID == GID_LIST) g->selected = (WORD)code;
         break;
     }
+    switch (pressed_button(iclass, code, gad)) {
+    case GID_ANALYZE: analyze(g); break;
+    case GID_RESCAN:  rescan(g); set_status(g, GS(MSG_GUI_LIST_REFRESHED)); break;
+    case GID_DEFRAG:  if (g->defrag_on && !g->scanning) defragment(g); break;
+    case GID_STOP:    break;   /* only meaningful inside a run; handled by drain_msgs */
+    case GID_ABOUT:   show_about(g); break;
+    }
+}
+
+static struct Gadget *add_button(struct Gadget *prev, struct NewGadget *ng,
+                                 WORD msg, UWORD id, BOOL on)
+{
+    struct TagItem t[] = { { GA_Disabled, !on }, { GT_Underscore, '_' }, { TAG_DONE, 0 } };
+    struct Gadget *gad;
+    ng->ng_GadgetText = (UBYTE *)GS(msg);
+    ng->ng_GadgetID   = id;
+    gad = CreateGadgetA(BUTTON_KIND, prev, ng, t);
+    ng->ng_LeftEdge  += ng->ng_Width + PAD;
+    return gad;
+}
+
+/* Create the gadgets for the window's current size, add them to it and
+ * work out where the map, the legend and the status lines go. */
+static BOOL layout(struct Gui *g)
+{
+    struct Window *w = g->win;
+    struct Gadget *prev;
+    struct NewGadget ng;
+    UWORD inner_w, inner_h, lv_rows, lv_h, y;
+
+    g->win_w = w->Width;
+    g->win_h = w->Height;
+    g->bor_l = w->BorderLeft;
+    g->bor_t = w->BorderTop;
+    inner_w  = g->win_w - g->bor_l - w->BorderRight;
+    inner_h  = g->win_h - g->bor_t - w->BorderBottom;
+
+    /* the list shows more volumes when there are more and the window is tall */
+    lv_rows = inner_h / 5 / (g->fh + 1);
+    if (lv_rows > g->vols->count) lv_rows = g->vols->count;
+    if (lv_rows < LIST_ROWS)      lv_rows = LIST_ROWS;
+    lv_h = lv_rows * (g->fh + 1) + 4;
+
+    prev = CreateContext(&g->glist);
+    if (!prev) return FALSE;
+    memset(&ng, 0, sizeof(ng));
+    ng.ng_VisualInfo = g->vi;
+    ng.ng_TextAttr   = g->scr->Font;
+
+    y = g->bor_t + PAD;
+    ng.ng_LeftEdge = g->bor_l + PAD;  ng.ng_TopEdge = y;
+    ng.ng_Width = inner_w - PAD * 2;  ng.ng_Height = lv_h;
+    ng.ng_GadgetID = GID_LIST;
+    {
+        struct TagItem t[] = { { GTLV_Labels, (ULONG)&g->labels },
+                               { GTLV_Selected, (ULONG)(g->selected < 0 ? ~0UL : (ULONG)g->selected) },
+                               { g->selected < 0 ? TAG_IGNORE : GTLV_MakeVisible, (ULONG)g->selected },
+                               { GTLV_ShowSelected, 0 }, { TAG_DONE, 0 } };
+        prev = g->lv_gad = CreateGadgetA(LISTVIEW_KIND, prev, &ng, t);
+    }
+    y += lv_h + PAD;
+
+    ng.ng_TopEdge = y;  ng.ng_Height = g->fh + 6;
+    ng.ng_Width   = (inner_w - PAD * 6) / 5;
+    prev = g->analyze_gad = add_button(prev, &ng, MSG_BTN_ANALYZE,    GID_ANALYZE, g->analyze_on);
+    prev =                  add_button(prev, &ng, MSG_BTN_RESCAN,     GID_RESCAN,  TRUE);
+    prev = g->defrag_gad  = add_button(prev, &ng, MSG_BTN_DEFRAGMENT, GID_DEFRAG,  g->defrag_on);
+    prev = g->stop_gad    = add_button(prev, &ng, MSG_BTN_STOP,       GID_STOP,    g->stop_on);
+    prev =                  add_button(prev, &ng, MSG_BTN_ABOUT,      GID_ABOUT,   TRUE);
+    if (!prev) return FALSE;          /* a failed CreateGadget fails all that follow */
+    y += ng.ng_Height + PAD;
+
+    /* map takes what is left above legend + status */
+    g->map_x = g->bor_l + PAD + 2;
+    g->map_y = y + 2;
+    g->map_w = inner_w - PAD * 2 - 4;
+    place_map(g);
+
+    AddGList(w, g->glist, (UWORD)~0, -1, NULL);
+    RefreshGList(g->glist, w, NULL, -1);
+    GT_RefreshWindow(w, NULL);
+    return TRUE;
+}
+
+static void drop_gadgets(struct Gui *g)
+{
+    FreeGadgets(g->glist);
+    g->glist = g->lv_gad = g->analyze_gad = g->defrag_gad = g->stop_gad = NULL;
+}
+
+/* Rebuild the window's contents if its size changed.  Call it only when no
+ * message is being looked at: the gadgets are replaced. */
+static void relayout(struct Gui *g)
+{
+    struct Window *w = g->win;
+    struct IntuiMessage *imsg;
+
+    if (w->Width == g->win_w && w->Height == g->win_h) return;
+
+    RemoveGList(w, g->glist, -1);
+    /* messages still queued may point at the gadgets about to be freed */
+    while ((imsg = GT_GetIMsg(w->UserPort)) != NULL) {
+        ULONG iclass = imsg->Class;
+        GT_ReplyIMsg(imsg);
+        if (iclass == IDCMP_CLOSEWINDOW)        g->quit = TRUE;
+        else if (iclass == IDCMP_REFRESHWINDOW) { GT_BeginRefresh(w); GT_EndRefresh(w, TRUE); }
+    }
+    drop_gadgets(g);
+
+    SetAPen(w->RPort, 0);
+    SetDrMd(w->RPort, JAM1);
+    RectFill(w->RPort, w->BorderLeft, w->BorderTop,
+             w->Width - w->BorderRight - 1, w->Height - w->BorderBottom - 1);
+    RefreshWindowFrame(w);
+    if (!layout(g)) {            /* out of memory: nothing to click any more */
+        drop_gadgets(g);
+        g->quit = TRUE;
+        return;
+    }
+    redraw_all(g);
+}
+
+/* The smallest size the contents still fit in; never more than the size
+ * the window opened with. */
+static void set_limits(struct Gui *g)
+{
+    static const WORD btn[] = { MSG_BTN_ANALYZE, MSG_BTN_RESCAN, MSG_BTN_DEFRAGMENT, MSG_BTN_STOP, MSG_BTN_ABOUT };
+    struct Window *w = g->win;
+    WORD  btn_w = 0, min_w, min_h;
+    UWORD i;
+    for (i = 0; i < sizeof(btn) / sizeof(btn[0]); i++) {
+        const char *s = GS(btn[i]);
+        WORD tw = TextLength(&g->scr->RastPort, (CONST_STRPTR)s, strlen(s));
+        if (tw > btn_w) btn_w = tw;
+    }
+    min_w = (WORD)(w->BorderLeft + w->BorderRight + 5 * (btn_w + 8) + 6 * PAD);
+    min_h = (WORD)(w->BorderTop + PAD + LIST_ROWS * (g->fh + 1) + 4 + PAD + g->fh + 6 + PAD +
+                   2 + MIN_MAP_ROWS * PITCH + 2 + PAD / 2 +
+                   g->fh + 4 + g->fh + PAD / 2 + w->BorderBottom);
+    if (min_w > w->Width)  min_w = w->Width;
+    if (min_h > w->Height) min_h = w->Height;
+    WindowLimits(w, min_w, min_h, ~0, ~0);
 }
 
 static BOOL build_window(struct Gui *g)
 {
-    struct Gadget *gctx, *prev;
-    struct NewGadget ng;
-    UWORD pad = 6, btn_h, btn_w, lv_h, inner_w, y, avail_h, bor_r, bor_b;
+    WORD  bar, zoom[4];
+    UWORD win_w, win_h;
+    BOOL  roomy;
 
     g->scr = LockPubScreen(NULL);
     if (!g->scr) return FALSE;
@@ -698,88 +1053,43 @@ static BOOL build_window(struct Gui *g)
 
     g->fh       = g->scr->Font->ta_YSize;
     g->baseline = g->scr->RastPort.Font ? g->scr->RastPort.Font->tf_Baseline : g->fh - 2;
-    g->bor_l    = g->scr->WBorLeft;
-    g->bor_t    = (UWORD)(g->scr->WBorTop + g->fh + 1);
-    bor_r       = g->scr->WBorRight;
-    bor_b       = g->scr->WBorBottom;
 
-    g->win_w = g->scr->Width  < 640 ? g->scr->Width : 640;
-    g->win_h = g->scr->Height < 480 ? g->scr->Height - 2 : 480;
-    inner_w  = g->win_w - g->bor_l - bor_r;
-    btn_h    = g->fh + 6;
-    btn_w    = (inner_w - pad * 6) / 5;
-    lv_h     = 4 * (g->fh + 1) + 4;
+    win_w = g->scr->Width  < 640 ? g->scr->Width : 640;
+    win_h = g->scr->Height < 480 ? g->scr->Height - 2 : 480;
+
+    /* the zoom gadget goes to the full screen below the title bar, unless
+     * the window opens at about that size already */
+    bar     = (WORD)(g->scr->BarHeight + 1);
+    zoom[0] = 0;               zoom[1] = bar;
+    zoom[2] = g->scr->Width;   zoom[3] = (WORD)(g->scr->Height - bar);
+    roomy   = g->scr->Width > 640 || g->scr->Height > 480 + bar;
 
     obtain_pens(g);
 
-    if (!CreateContext(&g->glist)) return FALSE;
-    gctx = g->glist;
-    memset(&ng, 0, sizeof(ng));
-    ng.ng_VisualInfo = g->vi;
-    ng.ng_TextAttr   = g->scr->Font;
-
-    y = g->bor_t + pad;
-    ng.ng_LeftEdge = g->bor_l + pad; ng.ng_TopEdge = y;
-    ng.ng_Width = inner_w - pad * 2;  ng.ng_Height = lv_h;
-    ng.ng_GadgetID = GID_LIST;
-    {
-        struct TagItem t[] = { { GTLV_Labels, (ULONG)&g->labels },
-                               { GTLV_Selected, (ULONG)(g->selected < 0 ? ~0UL : (ULONG)g->selected) },
-                               { GTLV_ShowSelected, 0 }, { TAG_DONE, 0 } };
-        prev = g->lv_gad = CreateGadgetA(LISTVIEW_KIND, gctx, &ng, t);
-        if (!prev) return FALSE;
-    }
-    y += lv_h + pad;
-
-    ng.ng_TopEdge = y; ng.ng_Height = btn_h; ng.ng_Width = btn_w;
-    ng.ng_LeftEdge = g->bor_l + pad;            ng.ng_GadgetText = GS(MSG_BTN_ANALYZE);    ng.ng_GadgetID = GID_ANALYZE;
-    { struct TagItem t[] = { { GT_Underscore, '_' }, { TAG_DONE, 0 } };
-      prev = g->analyze_gad = CreateGadgetA(BUTTON_KIND, prev, &ng, t); if (!prev) return FALSE; }
-    ng.ng_LeftEdge += btn_w + pad;              ng.ng_GadgetText = GS(MSG_BTN_RESCAN);     ng.ng_GadgetID = GID_RESCAN;
-    { struct TagItem t[] = { { GT_Underscore, '_' }, { TAG_DONE, 0 } };
-      prev = CreateGadgetA(BUTTON_KIND, prev, &ng, t); if (!prev) return FALSE; }
-    ng.ng_LeftEdge += btn_w + pad;              ng.ng_GadgetText = GS(MSG_BTN_DEFRAGMENT); ng.ng_GadgetID = GID_DEFRAG;
-    { struct TagItem t[] = { { GA_Disabled, TRUE }, { GT_Underscore, '_' }, { TAG_DONE, 0 } };
-      prev = g->defrag_gad = CreateGadgetA(BUTTON_KIND, prev, &ng, t); if (!prev) return FALSE; }
-    ng.ng_LeftEdge += btn_w + pad;              ng.ng_GadgetText = GS(MSG_BTN_STOP);       ng.ng_GadgetID = GID_STOP;
-    { struct TagItem t[] = { { GA_Disabled, TRUE }, { GT_Underscore, '_' }, { TAG_DONE, 0 } };
-      prev = g->stop_gad = CreateGadgetA(BUTTON_KIND, prev, &ng, t); if (!prev) return FALSE; }
-    ng.ng_LeftEdge += btn_w + pad;              ng.ng_GadgetText = GS(MSG_BTN_ABOUT);      ng.ng_GadgetID = GID_ABOUT;
-    { struct TagItem t[] = { { GT_Underscore, '_' }, { TAG_DONE, 0 } };
-      prev = CreateGadgetA(BUTTON_KIND, prev, &ng, t); if (!prev) return FALSE; }
-    y += btn_h + pad;
-
-    /* map takes what is left above legend + status */
-    g->status_y = g->win_h - bor_b - pad - g->fh;
-    g->legend_y = g->status_y - g->fh - 4;
-    avail_h     = g->legend_y - pad - 2 - (y + 2);
-    g->map_x    = g->bor_l + pad + 2;
-    g->map_y    = y + 2;
-    g->cols     = (inner_w - pad * 2 - 4) / PITCH;
-    g->rows     = avail_h / PITCH;
-    g->map_w    = g->cols * PITCH - 1;
-    g->map_h    = g->rows * PITCH - 1;
-
     {
         struct TagItem wt[] = {
-            { WA_Left,      (ULONG)((g->scr->Width  - g->win_w) / 2) },
-            { WA_Top,       (ULONG)((g->scr->Height - g->win_h) / 2) },
-            { WA_Width,     g->win_w },
-            { WA_Height,    g->win_h },
+            { WA_Left,      (ULONG)((g->scr->Width  - win_w) / 2) },
+            { WA_Top,       (ULONG)((g->scr->Height - win_h) / 2) },
+            { WA_Width,     win_w },
+            { WA_Height,    win_h },
             { WA_Title,     (ULONG)AMIDEFRAG_VERTITLE },
-            { WA_Gadgets,   (ULONG)g->glist },
             { WA_PubScreen, (ULONG)g->scr },
             { WA_IDCMP,     IDCMP_CLOSEWINDOW | IDCMP_GADGETUP | IDCMP_REFRESHWINDOW |
-                            LISTVIEWIDCMP | BUTTONIDCMP },
+                            IDCMP_NEWSIZE | IDCMP_VANILLAKEY | LISTVIEWIDCMP | BUTTONIDCMP },
             { WA_Flags,     WFLG_DRAGBAR | WFLG_DEPTHGADGET | WFLG_CLOSEGADGET |
+                            WFLG_SIZEGADGET | WFLG_SIZEBBOTTOM |
                             WFLG_ACTIVATE | WFLG_SMART_REFRESH },
+            { roomy ? WA_Zoom : TAG_IGNORE, (ULONG)zoom },
             { TAG_DONE, 0 }
         };
         g->win = OpenWindowTagList(NULL, wt);
     }
     if (!g->win) return FALSE;
-    GT_RefreshWindow(g->win, NULL);
-    return TRUE;
+    /* a window starts with the system's fixed-width font; the layout goes by
+     * the screen's */
+    if (g->scr->RastPort.Font) SetFont(g->win->RPort, g->scr->RastPort.Font);
+    set_limits(g);
+    return layout(g);
 }
 
 int gui_run(void)
@@ -793,6 +1103,7 @@ int gui_run(void)
 
     fill_labels(g);
     g->selected = g->vols->count ? 0 : -1;
+    g->analyze_on = TRUE;
 
     if (!build_window(g)) { rc = 20; goto done; }
 
@@ -811,11 +1122,15 @@ int gui_run(void)
             handle_msg(g, iclass, code, gad);
             if (g->quit) break;
         }
+        if (!g->quit) relayout(g);
     }
 
 done:
     if (g->have_map) FsMap_Free(&g->map);
-    if (g->win)   CloseWindow(g->win);
+    if (g->win) {
+        if (g->glist) RemoveGList(g->win, g->glist, -1);
+        CloseWindow(g->win);
+    }
     if (g->glist) FreeGadgets(g->glist);
     if (g->scr)   release_pens(g);
     if (g->vi)    FreeVisualInfo(g->vi);

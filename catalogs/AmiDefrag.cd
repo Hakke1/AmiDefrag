@@ -11,7 +11,8 @@
 ##   * Keep printf-style %-placeholders identical in translations (same
 ##     count and order; %% is a literal percent sign).
 ##   * Button strings keep their "|" separators.  The five main-window
-##     buttons share one row, so keep their labels short.
+##     buttons share one row, so keep their labels short, and give each a
+##     different letter after the "_": it is the button's keyboard shortcut.
 ##   * The CLI confirmation word YES is not translated: the program always
 ##     checks for the letters Y E S.
 ##   * The engines' own progress / journal lines and the DEBUG output stay
@@ -380,3 +381,33 @@ AmiDefrag - Boot volume
 ;
 MSG_GUI_BOOT_BODY
 %s (%s:) is the volume the system is running from (SYS:).\n\nAmiDefrag inhibits a volume for the whole run. While it works,\nnothing else can use SYS:: programs that touch it get errors or\n'please insert volume' requesters until the run is over.\n\nLIVE MODE skips every file that is currently open (the system\nkeeps state for open files that a move would break) and\ndefragments the rest. Close other programs first. A full\nbackup is still required.\n\nThe safer way is the AmiDefrag boot floppy (ADF in the\ndownload): boot it and defragment %s from there.
+;
+;==========================================================================
+; Rearranging floppy disks (appended 2026-12-25, ids stay positional)
+;==========================================================================
+MSG_PACK_WARNING_BODY
+EXPERIMENTAL SOFTWARE - %s (%s:) has %lu fragmented file(s).\n\nREARRANGE reads the whole disk into memory and writes it back in a\nnew order. It works on nearly full disks too, but the disk is\nunreadable if it is interrupted. It is therefore first saved as\n%s\n(deleted when all went well).\n\nFILE BY FILE keeps the disk valid all the time, but needs free space\nfor a copy of each file: %lu can be moved now, %lu need room first.\n\nMake sure you have a backup. The author accepts NO responsibility\nfor any loss of data caused by this software.
+;
+MSG_PACK_GADGETS
+Rearrange|File by file|Cancel
+;
+MSG_PACK_NO_BACKUP
+\n\nThis disk could also be rearranged as a whole, which needs no free\nspace on it. There is no place for the backup copy of the disk that\nthis requires, though: %lu KB next to AmiDefrag or on SYS:.
+;
+MSG_PACK_DAMAGED_BODY
+%s\n\nThe disk %s: is damaged now. Its old contents are in\n%s\n\nTo write them back to a good disk in drive %s:, type in a Shell:\nAmiDefrag %s: RESTORE "%s"
+;
+MSG_CLI_PACK_WARNING
+AmiDefrag reads all of %s: into memory and writes it back in a new order.\nThe disk is unreadable if that is interrupted, so it is first saved as\n%s\n(deleted when all went well; RESTORE writes it back).\nEXPERIMENTAL: the author accepts no responsibility for any loss of data.\n
+;
+MSG_CLI_PACK_NO_BACKUP
+No place for the backup copy of the disk (%lu KB, not in RAM: and not on\nthe disk itself). Name a file with BACKUP=<file>.\n
+;
+MSG_CLI_PACK_DAMAGED
+THE DISK IS DAMAGED. Its old contents are in %s\nWrite them back with: AmiDefrag %s: RESTORE "%s"\n
+;
+MSG_CLI_RESTORE_WARNING
+This overwrites the disk in %s: with the contents of\n%s\n
+;
+MSG_CLI_RESTORED
+Disk restored.\n

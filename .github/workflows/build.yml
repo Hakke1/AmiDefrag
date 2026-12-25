@@ -67,6 +67,7 @@ jobs:
           make linux
           make linux-gui
           make -C host check-index
+          make -C host check-grid
 
       # Real FFS made by xdftool: the map must parse it, find the files and
       # report the fragmentation the delete/rewrite pattern creates.
