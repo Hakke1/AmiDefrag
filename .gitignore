@@ -9,4 +9,5 @@ Disk.info
 Disk.info.uaem
 __pycache__/
 host/runidx_test
+host/grid_test
 src/amidefrag_strings.h

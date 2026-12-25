@@ -156,6 +156,7 @@ test/make_bigfrag.py --fs ffs   # 1 GB torture image (also pfs3 / sfs), see belo
 test/sfs_handler_defrag.py IMG --partition FRG2   # SFS engine check through amifuse (see file)
 python3 test/pfsfuzz.py 10              # PFS3 engine fuzz loop through the real pfs3aio (needs amifuse)
 make -C host check-index                # PFS3 bitmap setter + free-run index randomized check (plain gcc)
+make -C host check-grid                 # block map grid: every block in one square, the area filled (plain gcc)
 test/pfs_bigcheck.py IMG --partition FRG1   # PFS3 engine on a copy of a big image, handler-verified
 ```
 
@@ -170,7 +171,11 @@ GUI: run `AmiDefrag` from the Shell without arguments or from Workbench.
 Pick a volume, press **Analyze**. **Stop** ends a scan at once and a
 defragmentation after the file in flight has been committed, so the
 volume is consistent; the rest can be done in a later run. In the CLI,
-Ctrl-C does the same.
+Ctrl-C does the same. The underlined letter in a button is its keyboard
+shortcut. The window can be resized, and the map fills the space it gets:
+a bigger window shows more detail, and on a small volume such as a floppy
+every block has its own, larger square. On a screen with few colours the
+system, reserved and unknown blocks are squares with a dot in the middle.
 
 CLI (Amiga and Linux share the template):
 

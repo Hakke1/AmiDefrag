@@ -75,6 +75,23 @@ void FsMap_SetRange(struct FsMap *m, ULONG first, ULONG n, UBYTE cls);
  * otherwise free. */
 UBYTE FsMap_Cell(const struct FsMap *m, ULONG first, ULONG n);
 
+/* The grid a window draws the map on: cells squares, cols per row, each
+ * pitch_x by pitch_y pixels including a 1-pixel gap.  Every cell stands for
+ * at least one block and the blocks are spread evenly over all cells, so
+ * the grid fills the area whatever the volume's size. */
+struct MapGrid {
+    ULONG nblocks, cells;
+    UWORD cols, rows, pitch_x, pitch_y;
+};
+
+/* Fit nblocks into width x height pixels.  pitch is the normal cell size;
+ * a volume with fewer blocks than that gives cells gets larger ones. */
+void FsMap_GridFit(struct MapGrid *gr, ULONG nblocks, ULONG width, ULONG height, UWORD pitch);
+/* First block of cell i; cell i ends where cell i + 1 begins (i <= cells). */
+ULONG FsMap_GridBlock(const struct MapGrid *gr, ULONG i);
+/* The cell block blk is in. */
+ULONG FsMap_GridCell(const struct MapGrid *gr, ULONG blk);
+
 /* Recount m->count[] from the nibbles (after all marking is done). */
 void FsMap_Recount(struct FsMap *m);
 

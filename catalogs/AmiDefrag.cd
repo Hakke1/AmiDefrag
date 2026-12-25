@@ -11,7 +11,8 @@
 ##   * Keep printf-style %-placeholders identical in translations (same
 ##     count and order; %% is a literal percent sign).
 ##   * Button strings keep their "|" separators.  The five main-window
-##     buttons share one row, so keep their labels short.
+##     buttons share one row, so keep their labels short, and give each a
+##     different letter after the "_": it is the button's keyboard shortcut.
 ##   * The CLI confirmation word YES is not translated: the program always
 ##     checks for the letters Y E S.
 ##   * The engines' own progress / journal lines and the DEBUG output stay

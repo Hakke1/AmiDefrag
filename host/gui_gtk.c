@@ -115,26 +115,24 @@ static gboolean draw_map(GtkWidget *w, cairo_t *cr, gpointer ud)
 {
     struct App *a = (struct App *)ud;
     int W = gtk_widget_get_allocated_width(w), H = gtk_widget_get_allocated_height(w);
-    ULONG pitch = PITCH, cols, rows, cells, per, i;
+    struct MapGrid gr;
+    ULONG i;
+    int gx, gy;
 
     cairo_set_source_rgb(cr, 0.62, 0.62, 0.62);
     cairo_paint(cr);
     g_mutex_lock(&a->lock);
-    /* a small volume has fewer blocks than squares: grow the squares so
-     * the grid still fills the area (the Amiga window keeps them small) */
     if (a->have_map && a->map.nblocks) {
-        while (pitch < 24 && (ULONG)(W / (pitch + 1)) * (ULONG)(H / (pitch + 1)) >= a->map.nblocks) pitch++;
-    }
-    cols = W / pitch; rows = H / pitch;
-    cells = cols * rows;
-    if (a->have_map && cells) {
-        per = (a->map.nblocks + cells - 1) / cells;
-        if (per == 0) per = 1;
-        for (i = 0; i * per < a->map.nblocks; i++) {
-            UBYTE c = FsMap_Cell(&a->map, i * per, per);
+        FsMap_GridFit(&gr, a->map.nblocks, W + 1, H + 1, PITCH);
+        gx = (W + 1 - gr.cols * gr.pitch_x) / 2;
+        gy = (H + 1 - gr.rows * gr.pitch_y) / 2;
+        for (i = 0; i < gr.cells; i++) {
+            ULONG blk = FsMap_GridBlock(&gr, i);
+            UBYTE c = FsMap_Cell(&a->map, blk, FsMap_GridBlock(&gr, i + 1) - blk);
             if (c >= BLK_CLASSES) c = BLK_UNKN;
             cairo_set_source_rgb(cr, colour[c][0], colour[c][1], colour[c][2]);
-            cairo_rectangle(cr, (i % cols) * pitch, (i / cols) * pitch, pitch - 1, pitch - 1);
+            cairo_rectangle(cr, gx + (int)(i % gr.cols) * gr.pitch_x, gy + (int)(i / gr.cols) * gr.pitch_y,
+                            gr.pitch_x - 1, gr.pitch_y - 1);
             cairo_fill(cr);
         }
     }
